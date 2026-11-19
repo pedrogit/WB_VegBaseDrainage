@@ -255,6 +255,13 @@ cacheableGdalTranslateVRT <- function(mapName, destinationPath){
 ##############################################################################
 # Download and patch CANSIS soil maps with SoilGrids data
 ##############################################################################
+writeSoilGridsFloatInput <- function(from, filename) {
+  # UInt32's maximum-value NoData code can leak into disk-backed reprojection.
+  # Re-encode missing cells before any interpolation, not after it.
+  terra::writeRaster(from, filename, datatype = "FLT4S", NAflag = -9999,
+                     gdal = c("COMPRESS=LZW", "TILED=YES"), overwrite = FALSE)
+}
+
 getAndPatchCANSISSoilMap <- function(
   mapName,
   plotAndPixelGroupArea,
@@ -307,6 +314,15 @@ getAndPatchCANSISSoilMap <- function(
     userTags = c(userTags, paste0('SoilGrids_0-5cm_mean_', SGMapName, ".tif"))
   )
 
+  sgrast <- Cache(
+    writeSoilGridsFloatInput,
+    from = sgrast,
+    filename = file.path(destinationPath,
+      paste0("SoilGrids_", SGMapName, "_0-5cm_mean_native_float32.tif")),
+    cachePath = cachePath,
+    userTags = c(userTags, paste0("SoilGrids_", SGMapName, "_native_float32"))
+  )
+
   message("------------------------------------------------------------------------------")   
   message("Cropping/reprojecting/resampling and masking SoilGrids ", SGMapName, "...") 
   patchRast <- Cache(
@@ -315,11 +331,13 @@ getAndPatchCANSISSoilMap <- function(
     cropTo = plotAndPixelGroupArea,
     projectTo = plotAndPixelGroupAreaRast,
     maskTo = plotAndPixelGroupArea,
-    writeTo = file.path(destinationPath, paste0("SoilGrids_", SGMapName, "_0-5cm_mean_postProcessed.tif")),
+    writeTo = file.path(destinationPath, paste0("SoilGrids_", SGMapName, "_0-5cm_mean_postProcessed_float32.tif")),
     method = "bilinear",
+    datatype = "FLT4S",
+    NAflag = -9999,
     cachePath = cachePath,
     userTags = c(userTags, paste0('SoilGrids_0-5cm_mean_', SGMapName, "_postProcessed.tif")),
-    overwrite = TRUE
+    overwrite = FALSE
   )
   
   message("------------------------------------------------------------------------------")   

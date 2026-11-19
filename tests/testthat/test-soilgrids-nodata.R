@@ -1,0 +1,40 @@
+testthat::test_that("Float32 input preserves SoilGrids NoData in disk-backed projection", {
+  testthat::skip_if_not_installed("terra")
+  helpers <- new.env(parent = globalenv())
+  sys.source(testthat::test_path("..", "..", "R", "WB_VegBasedDrainage.R"), helpers)
+  outputRoot <- Sys.getenv("DRAINAGE_TEST_OUTPUT_DIR")
+  if (!nzchar(outputRoot)) outputRoot <- tempdir()
+  dir.create(outputRoot, recursive = TRUE, showWarnings = FALSE)
+  work <- tempfile("soilgrids-nodata-", tmpdir = outputRoot)
+  dir.create(work)
+  on.exit(unlink(work, recursive = TRUE), add = TRUE)
+  old <- terra::terraOptions(print = FALSE)
+  on.exit(terra::terraOptions(tempdir = old$tempdir, todisk = old$todisk), add = TRUE)
+  terra::terraOptions(tempdir = work, todisk = TRUE)
+
+  source <- terra::rast(nrows = 12, ncols = 12, xmin = -120, xmax = -119,
+                        ymin = 54, ymax = 55, crs = "EPSG:4326")
+  terra::values(source) <- rep(c(rep(NA_real_, 6), rep(250, 6)), 12)
+  uintPath <- file.path(work, "native_uint32.tif")
+  terra::writeRaster(source, uintPath, datatype = "INT4U", NAflag = 4294967295)
+  original <- terra::rast(uintPath)
+  floatPath <- file.path(work, "native_float32.tif")
+  safe <- helpers$writeSoilGridsFloatInput(original, floatPath)
+  testthat::expect_identical(terra::datatype(safe), "FLT4S")
+  testthat::expect_equal(terra::values(safe), terra::values(original))
+  testthat::expect_error(helpers$writeSoilGridsFloatInput(original, floatPath))
+
+  target <- terra::project(terra::rast(source), "EPSG:3857")
+  actual <- terra::project(safe, target, method = "bilinear",
+                          filename = file.path(work, "projected.tif"))
+  # An in-memory source provides an independent reference without UInt32 encoding.
+  terra::terraOptions(todisk = FALSE)
+  expected <- terra::project(source, target, method = "bilinear")
+  observed <- terra::values(actual)
+  testthat::expect_equal(is.na(observed), is.na(terra::values(expected)))
+  testthat::expect_true(anyNA(observed))
+  testthat::expect_true(any(is.finite(observed)))
+  testthat::expect_true(all(observed[!is.na(observed)] >= 0 &
+                            observed[!is.na(observed)] <= 1000))
+  testthat::expect_equal(observed, terra::values(expected), tolerance = 1e-5)
+})
