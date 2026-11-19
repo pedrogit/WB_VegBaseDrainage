@@ -354,6 +354,27 @@ getAndPatchCANSISSoilMap <- function(
 ##############################################################################
 # Fit the drainage model with plot data points
 ##############################################################################
+extractDrainagePredictors <- function(plotPoints, covariateMapList, pixelDist = 0) {
+  predictorNames <- names(covariateMapList)
+  if (is.null(predictorNames) || anyNA(predictorNames) ||
+      any(!nzchar(predictorNames)) || anyDuplicated(predictorNames))
+    stop("Covariate maps must have unique, nonempty predictor names.")
+  for (predictor in predictorNames) {
+    raster <- covariateMapList[[predictor]]
+    if (is.null(raster) || terra::nlyr(raster) != 1L)
+      stop("Expected one raster layer for predictor: ", predictor)
+    # File-backed layer names are not part of the model's predictor schema.
+    names(raster) <- predictor
+    extracted <- terra::extract(raster, plotPoints, method = "bilinear",
+      search_radius = pixelDist * mean(terra::res(raster)), ID = FALSE)
+    if (!predictor %in% names(extracted) || nrow(extracted) != nrow(plotPoints))
+      stop("Unexpected extraction result for predictor: ", predictor)
+    # Keep only the measurement, not optional distance/cell diagnostic columns.
+    plotPoints[[predictor]] <- extracted[[predictor]]
+  }
+  plotPoints
+}
+
 fit_WB_VegBasedDrainageModel <- function(
   plotPoints,
   covariateMapList,
@@ -363,38 +384,7 @@ fit_WB_VegBasedDrainageModel <- function(
   message("Fitting a model using the plot points provided in the data folder (n=", nbPlotPoints, "), soil (clay, silt, ")
   message("sand and bulked density), aspect, downslope distance to water, ecoprovince and TWI maps...")
   message("------------------------------------------------------------------------------")   
-  # Extract values from covariate maps
-  for (i in seq_along(covariateMapList)) {
-    # Extract the values only if the covariate is not NULL
-    if (!is.null(covariateMapList[i])){
-      message("Extracting values from ", names(covariateMapList)[i], "...")
-      message("  searching at a max distance of ", pixelDist, " pixels for \"with value\" pixels...")
-      # For SpatRaster we can:
-      # - bind the produced column directly,
-      # - add a radius to search for the neared pixel value if the point fall into a NA pixel,
-      # - prevent the ID column to be added.
-      plotPoints <- terra::extract(
-        covariateMapList[[i]], 
-        plotPoints, 
-        bind = TRUE, 
-        method = "bilinear", 
-        search_radius = pixelDist * mean(res(covariateMapList[[i]])), 
-        ID = FALSE
-      )
-      
-      # Remove the last useless columns
-      plotPoints <- plotPoints[, -((ncol(plotPoints) - 1):ncol(plotPoints))]
-
-      # Rename the extracted column
-      if (! names(covariateMapList)[i] %in% names(plotPoints)){
-        names(plotPoints)[names(plotPoints) == names(covariateMapList)[i]] <- names(covariateMapList)[i]
-      }
-    }
-    else {
-      message("WARNING: For some reason,", names(covariateMapList)[i], " does ", 
-              "not exist... It will not be taken into account when fittng the model...")
-    }
-  }
+  plotPoints <- extractDrainagePredictors(plotPoints, covariateMapList, pixelDist)
   message("------------------------------------------------------------------------------")   
 
   # Keep rows where specified columns are not NA
