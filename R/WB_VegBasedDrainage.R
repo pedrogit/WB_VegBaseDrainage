@@ -307,6 +307,144 @@ writeSoilGridsFloatInput <- function(from, filename) {
                      gdal = c("COMPRESS=LZW", "TILED=YES"), overwrite = FALSE)
 }
 
+cansisValidProvinces <- c("AB", "BC", "MB", "NB", "NL", "NS", "NT", "NU", "ON", "PE", "QC", "SK", "YT")
+
+cansisProvincialFileName <- function(mapName, province, depth = "X0_5_cm") {
+  province <- toupper(trimws(as.character(province)))
+  if (length(province) != 1L || is.na(province) || !(province %in% cansisValidProvinces))
+    stop("Unsupported Canadian province/territory code for CANSIS: ", paste(province, collapse = ", "))
+  # AAFC's griddedSoilsCanada uses a hyphen for YT and an underscore for all other jurisdictions.
+  periodTag <- if (identical(province, "YT")) "1980-2000v1" else "1980_2000v1"
+  paste0(mapName, "_", depth, "_100m", periodTag, "_", province, ".tif")
+}
+
+getCANSISProvinceCodes <- function(area, provinces = NULL, bufferMeters = 10000, cachePath = tempdir()) {
+  if (inherits(area, "SpatRaster")) {
+    area <- terra::as.polygons(terra::ext(area), crs = terra::crs(area))
+  } else if (!inherits(area, "SpatVector")) {
+    stop("area must be a SpatVector or SpatRaster.")
+  }
+
+  if (is.null(provinces)) {
+    if (requireNamespace("rnaturalearth", quietly = TRUE) &&
+        requireNamespace("rnaturalearthhires", quietly = TRUE)) {
+      provinces <- terra::vect(rnaturalearth::ne_states(country = "canada", returnclass = "sf"))
+    } else {
+      ne <- reproducible::prepInputs(
+        url = "https://naturalearth.s3.amazonaws.com/10m_cultural/ne_10m_admin_1_states_provinces.zip",
+        targetFile = "ne_10m_admin_1_states_provinces.shp",
+        destinationPath = cachePath,
+        fun = terra::vect
+      )
+      provinces <- ne[ne$adm0_a3 == "CAN", ]
+    }
+  } else if (!inherits(provinces, "SpatVector")) {
+    provinces <- terra::vect(provinces)
+  }
+
+  # Include nearby jurisdictions so edge pixels have soil coverage after resampling.
+  searchArea <- if (is.numeric(bufferMeters) && length(bufferMeters) == 1L &&
+                    is.finite(bufferMeters) && bufferMeters > 0) {
+    terra::buffer(area, width = bufferMeters)
+  } else {
+    area
+  }
+  if (!terra::same.crs(provinces, searchArea)) {
+    provinces <- terra::project(provinces, terra::crs(searchArea))
+  }
+
+  hits <- apply(terra::relate(provinces, searchArea, "intersects"), 1L, any)
+  if (!any(hits))
+    stop("Study/plot area does not intersect any Canadian province or territory for CANSIS download.")
+
+  matched <- provinces[hits, ]
+  codes <- if ("postal" %in% names(matched)) {
+    as.character(matched$postal)
+  } else if ("iso_3166_2" %in% names(matched)) {
+    sub("^CA-", "", as.character(matched$iso_3166_2))
+  } else {
+    stop("Province boundary layer must contain a 'postal' or 'iso_3166_2' column.")
+  }
+  codes <- sort(unique(toupper(trimws(codes))))
+  codes <- codes[!is.na(codes) & nzchar(codes)]
+  unknown <- setdiff(codes, cansisValidProvinces)
+  if (length(unknown))
+    stop("Unexpected province/territory codes from boundary intersection: ", paste(unknown, collapse = ", "))
+  if (!length(codes))
+    stop("Could not resolve any valid Canadian province/territory codes for CANSIS download.")
+  codes
+}
+
+downloadCANSISProvincialFile <- function(url, destFile, overwrite = FALSE, maxAttempts = 3L) {
+  dir.create(dirname(destFile), recursive = TRUE, showWarnings = FALSE)
+  if (!isTRUE(overwrite) && file.exists(destFile) && isTRUE(file.info(destFile)$size > 0)) {
+    readable <- tryCatch({
+      r <- terra::rast(destFile)
+      terra::nlyr(r) >= 1L
+    }, error = function(e) FALSE)
+    if (isTRUE(readable)) return(destFile)
+    unlink(destFile)
+  }
+
+  # Keep incomplete downloads separate from files that later runs may reuse.
+  tmpFile <- paste0(destFile, ".part-", Sys.getpid())
+  on.exit(if (file.exists(tmpFile)) unlink(tmpFile), add = TRUE)
+  lastError <- NULL
+  for (attempt in seq_len(maxAttempts)) {
+    if (file.exists(tmpFile)) unlink(tmpFile)
+    # agriculture.canada.ca resets Windows Schannel TLS handshakes when ALPN is advertised.
+    handle <- curl::new_handle(
+      ssl_enable_alpn = FALSE,
+      followlocation = TRUE,
+      connecttimeout = 60L,
+      timeout = 1800L
+    )
+    ok <- tryCatch({
+      curl::curl_download(url = url, destfile = tmpFile, mode = "wb", handle = handle)
+      r <- terra::rast(tmpFile)
+      stopifnot(terra::nlyr(r) >= 1L)
+      TRUE
+    }, error = function(e) {
+      lastError <<- e
+      FALSE
+    })
+    if (isTRUE(ok)) {
+      if (file.exists(destFile)) unlink(destFile)
+      if (!file.rename(tmpFile, destFile)) {
+        if (!file.copy(tmpFile, destFile, overwrite = TRUE))
+          stop("Downloaded CANSIS file could not be moved into place: ", destFile)
+        unlink(tmpFile)
+      }
+      return(destFile)
+    }
+    if (attempt < maxAttempts) Sys.sleep(2 * attempt)
+  }
+  stop("Failed to download CANSIS raster ", url, " after ", maxAttempts, " attempts: ",
+       conditionMessage(lastError))
+}
+
+mergeCANSISProvincialRasters <- function(files, vrtFile) {
+  if (!length(files) || !all(file.exists(files)))
+    stop("All provincial CANSIS raster files must exist before merging.")
+  if (length(files) == 1L) return(terra::rast(files[1L]))
+
+  rasters <- lapply(files, terra::rast)
+  ref <- rasters[[1L]]
+  aligned <- all(vapply(rasters[-1L], function(r) {
+    terra::same.crs(ref, r) &&
+      isTRUE(all.equal(terra::res(ref), terra::res(r), tolerance = 1e-6)) &&
+      isTRUE(all.equal(terra::origin(ref), terra::origin(r), tolerance = 1e-6))
+  }, logical(1)))
+
+  if (aligned) {
+    # A virtual mosaic keeps aligned provincial tiles on disk instead of copying them.
+    dir.create(dirname(vrtFile), recursive = TRUE, showWarnings = FALSE)
+    return(terra::vrt(files, filename = vrtFile, overwrite = TRUE))
+  }
+  # Different tile grids cannot share the lightweight aligned-tile VRT path.
+  terra::merge(terra::sprc(rasters))
+}
+
 getAndPatchCANSISSoilMap <- function(
   mapName,
   plotAndPixelGroupArea,
@@ -318,26 +456,41 @@ getAndPatchCANSISSoilMap <- function(
   userTags = NULL
 ){
   varMapName <- paste0("WB_VBD_", mapName, "Map") # e.g. WB_VBD_clayMap
-  message("Downloading/cropping/reprojecting/resampling and masking ", varMapName, "...")
+  message("Downloading/merging/cropping/reprojecting/resampling and masking ", varMapName, "...")
 
-  baseURL = "https://sis.agr.gc.ca/cansis/nsdb/psm"
+  baseURL <- "https://agriculture.canada.ca/atlas/data_donnees/griddedSoilsCanada/data_donnees/raster"
   nameEnd <- "_X0_5_cm_100m1980-2000v1"
   ext <- ".tif"
 
-  fileName <- paste0(mapName, nameEnd, ext)
+  provinces <- getCANSISProvinceCodes(plotAndPixelGroupArea, cachePath = cachePath)
+  message("Resolved CANSIS ", mapName, " provinces: ", paste(provinces, collapse = ", "))
+
+  provFiles <- vapply(provinces, function(prov) {
+    fileName <- cansisProvincialFileName(mapName, prov)
+    destFile <- file.path(destinationPath, fileName)
+    url <- paste0(baseURL, "/", mapName, "/", fileName)
+    message("Downloading CANSIS ", mapName, " (", prov, "): ", fileName)
+    downloadCANSISProvincialFile(url = url, destFile = destFile)
+  }, character(1))
+
+  vrtFile <- file.path(
+    destinationPath,
+    paste0("CANSIS_", mapName, "_X0_5_cm_100m_", paste(provinces, collapse = "_"), ".vrt")
+  )
+  mergedCansis <- mergeCANSISProvincialRasters(provFiles, vrtFile = vrtFile)
+
+  postProcessedPath <- file.path(destinationPath, paste0("CANSIS_", mapName, nameEnd, "_postProcessed", ext))
   rast <- Cache(
-    prepInputs,
-    url = paste0(baseURL, "/", mapName, "/", fileName),
-    targetFile = fileName,
-    destinationPath = destinationPath,
-    fun = terra::rast,
+    postProcess,
+    mergedCansis,
     cropTo = plotAndPixelGroupArea,
     projectTo = plotAndPixelGroupAreaRast,
     maskTo = plotAndPixelGroupArea,
-    writeTo = paste0("CANSIS_", mapName, nameEnd, "_postProcessed", ext),
+    writeTo = postProcessedPath,
     method = "bilinear",
     cachePath = cachePath,
-    userTags = c(userTags, paste0("CANSIS_", mapName, nameEnd, "_postProcessed", ext)),
+    userTags = c(userTags, paste0("CANSIS_", mapName, nameEnd, "_postProcessed", ext),
+                 paste(provinces, collapse = "_")),
     overwrite = TRUE
   )
   
