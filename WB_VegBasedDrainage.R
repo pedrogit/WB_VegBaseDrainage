@@ -16,7 +16,7 @@ defineModule(sim, list(
                   "caret", "randomForest", "pROC"),
   loadOrder = list(after = c("WB_HartJohnstoneForestClasses")),
   parameters = rbind(
-    defineParameter("WB_VegBasedDrainageTimeStep", "numeric", 10, NA, NA,
+    defineParameter("WB_VegBasedDrainageTimeStep", "numeric", NA_real_, NA, NA,
                     "Simulation time at which the drainage map is regenerated."),
     defineParameter("searchDistInPixelNb", "numeric", 1, NA, NA,
                     "Distance, in number of pixel, to search for \"with value\" covariate values when plot points fall into NA pixels.")
@@ -27,6 +27,16 @@ defineModule(sim, list(
                  desc = paste("WB_HartJohnstoneForestClassesMap from the ",
                               "WB_HartJohnstoneForestClasses module used as ",
                               "standtype"),
+                 sourceURL = NA),
+    # simInit exposes user-supplied objects to .inputObjects through this
+    # metadata. The classifier's output does not exist until its first event.
+    expectsInput(objectName = "pixelGroupMap",
+                 objectClass = "SpatRast",
+                 desc = "Optional initialization grid when the loaded forest classifier has not yet produced its map.",
+                 sourceURL = NA),
+    expectsInput(objectName = "rasterToMatch",
+                 objectClass = "SpatRast",
+                 desc = "Optional fallback initialization grid when neither a forest-class map nor pixelGroupMap is available.",
                  sourceURL = NA),
     expectsInput(objectName = "plotPoints", 
                  objectClass = "data.table", 
@@ -74,7 +84,7 @@ defineModule(sim, list(
                  desc = "", 
                  sourceURL = NA),
     expectsInput(objectName = "EcoProvincesMap", 
-                 objectClass = "SpatVector", 
+                 objectClass = "SpatRaster",
                  desc = "", 
                  sourceURL = "https://dmap-prod-oms-edc.s3.us-east-1.amazonaws.com/ORD/Ecoregions/cec_na/NA_CEC_Eco_Level3.zip")
   ),
@@ -90,19 +100,76 @@ doEvent.WB_VegBasedDrainage = function(sim, eventTime, eventType) {
     eventType,
     
     init = {
-      sim <- scheduleEvent(sim, time(sim), "WB_VegBasedDrainage", "reComputeDrainageMap", 2)
+      mod$drainageInterval <- resolveDrainageInterval(
+        P(sim)$WB_VegBasedDrainageTimeStep,
+        params(sim)$Biomass_core$successionTimestep,
+        if (drainageHasClassifier(sim)) params(sim)$WB_HartJohnstoneForestClasses$WB_HJForestClassesTimeStep)
+      mod$drainageIndex <- 0L
+      # Predict after the coupled classifier has refreshed the forest classes.
+      sim <- scheduleEvent(sim, time(sim), "WB_VegBasedDrainage", "reComputeDrainageMap", 8.6)
     },
     
     reComputeDrainageMap = {
       sim <- reComputeDrainageMap(sim)
-      sim <- scheduleEvent(sim, time(sim) + P(sim)$WB_VegBasedDrainageTimeStep, "WB_VegBasedDrainage", "reComputeDrainageMap")
+      mod$drainageIndex <- mod$drainageIndex + 1L
+      # Count from the start to avoid accumulating floating-point timing drift.
+      nextTime <- start(sim) + mod$drainageIndex * mod$drainageInterval
+      if (nextTime <= end(sim))
+        sim <- scheduleEvent(sim, nextTime, "WB_VegBasedDrainage", "reComputeDrainageMap", 8.6)
     },
     warning(noEventWarning(sim))
   )
   return(invisible(sim))
 }
 
+drainageHasClassifier <- function(sim) {
+  loaded <- SpaDES.core::modules(sim)
+  "WB_HartJohnstoneForestClasses" %in%
+    c(names(loaded), unlist(loaded, use.names = FALSE))
+}
+
+fitDrainageModelIfReady <- function(sim, allowDefer = FALSE) {
+  if (!is.null(sim$WB_VegBasedDrainageModel)) return(sim)
+  if (is.null(sim$plotPoints)) stop("Drainage training requires plotPoints.")
+  mapNames <- drainagePredictorMaps()
+  if (!"standtype" %in% names(sim$plotPoints)) {
+    if (is.null(sim$WB_HartJohnstoneForestClassesMap)) {
+      # The classifier may be loaded but not have produced its first map yet.
+      if (allowDefer && drainageHasClassifier(sim)) return(sim)
+      stop("Drainage training needs standtype in plotPoints or a current forest-class map.")
+    }
+    mapNames <- c(standtype = "WB_HartJohnstoneForestClassesMap", mapNames)
+  }
+  maps <- setNames(lapply(mapNames, function(nm) sim[[nm]]), names(mapNames))
+  if ("standtype" %in% names(maps))
+    maps$standtype <- canonicalDrainageForest(maps$standtype)
+  sim$WB_VegBasedDrainageModel <- fit_WB_VegBasedDrainageModel(
+    plotPoints = sim$plotPoints, covariateMapList = maps,
+    pixelDist = P(sim)$searchDistInPixelNb)
+  if (is.null(sim$WB_VegBasedDrainageModel)) stop("Drainage model fitting returned no model.")
+  sim
+}
+
+alignDrainagePredictionInputs <- function(sim, template) {
+  validateDrainageRaster(template, "prediction grid")
+  for (nm in drainagePredictorMaps()) {
+    x <- sim[[nm]]
+    validateDrainageRaster(x, nm)
+    if (!terra::compareGeom(x, template, stopOnError = FALSE)) {
+      # Province codes are categories; interpolation would invent invalid codes.
+      method <- if (nm == "EcoProvincesMap") "near" else "bilinear"
+      x <- terra::project(x, template, method = method)
+    }
+    sim[[nm]] <- x
+  }
+  sim
+}
+
 reComputeDrainageMap <- function(sim) {
+  if (is.null(sim$WB_HartJohnstoneForestClassesMap))
+    stop("Drainage prediction requires WB_HartJohnstoneForestClassesMap; the classifier must run first.")
+  sim <- fitDrainageModelIfReady(sim)
+  sim <- alignDrainagePredictionInputs(sim, sim$WB_HartJohnstoneForestClassesMap)
   message("Recomputing sim$WB_VegBasedDrainageMap for ", 
           format(ncell(sim$WB_HartJohnstoneForestClassesMap), scientific = FALSE), " pixels..")
   sim$WB_VegBasedDrainageMap <- computeDrainageMap(
@@ -124,37 +191,10 @@ reComputeDrainageMap <- function(sim) {
 .inputObjects <- function(sim) {
   userTags <- c(currentModule(sim), "function:.inputObjects") 
   ##############################################################################
-  # Generate a fake WB_HartJohnstoneForestClassesMap if it is not supplied
+  # A loaded classifier is a provider even before its first classification event.
   ##############################################################################
-  if(!suppliedElsewhere("WB_HartJohnstoneForestClassesMap", sim)){
-    rastWidth <- 1000
-    message("##############################################################################")   
-    message("WB_HartJohnstoneForestClassesMap not supplied.")   
-    message("Please couple with the WB_HartJohnstoneForestClasses module. ")   
-    message("Creating random map ", rastWidth, " pixels by ", rastWidth, " pixels for 6 forest ")   
-    message("classes (\"deci (1)\", \"mixed (2)\", \"conimix (3)\", \"jackpine (4)\", ")   
-    message("\"larch (5)\" and \"spruce (6)\")...")
-
-    sim$WB_HartJohnstoneForestClassesMap <- Cache(
-      getRandomCategoricalMap,
-      origin = c(-667296, 1758502),
-      ncol = rastWidth,
-      nrow = rastWidth,
-      crs = "ESRI:102002",
-      nbregion = 2000,
-      valuevect = 1:6,
-      seed = 100,
-      userTags = c(userTags, "WB_HartJohnstoneForestClassesMap")
-    )
-    
-    # Convert to factor and add proper labels
-    sim$WB_HartJohnstoneForestClassesMap <- terra::as.factor(sim$WB_HartJohnstoneForestClassesMap)
-    levels(sim$WB_HartJohnstoneForestClassesMap) <- data.frame(
-      value = c(1L, 2L, 3L, 4L, 5L, 6L),
-      class = c("deci", "mixed", "conimix", "jackpine", "larch", "spruce")
-    )
-    names(sim$WB_HartJohnstoneForestClassesMap) <- "standtype"
-  }
+  if (is.null(sim$WB_HartJohnstoneForestClassesMap) && !drainageHasClassifier(sim))
+    stop("WB_VegBasedDrainage requires an externally supplied WB_HartJohnstoneForestClassesMap or a loaded WB_HartJohnstoneForestClasses provider.")
 
   if (!is.null(sim$WB_HartJohnstoneForestClassesMap)){
     baseRast <- sim$WB_HartJohnstoneForestClassesMap
@@ -169,6 +209,7 @@ reComputeDrainageMap <- function(sim) {
     stop(paste("At least one of WB_HartJohnstoneForestClassesMap, pixelGroupMap or ",
                "rasterToMatch must be defined in sim before WB_VegBasedDrainage can be initialized..."))
   }
+  validateDrainageRaster(baseRast, "drainage initialization grid")
   baseExtent <- ext(baseRast)
   baseCRS <- crs(baseRast)
   baseExtentPoly <- vect(baseExtent, crs = baseCRS)
@@ -176,7 +217,8 @@ reComputeDrainageMap <- function(sim) {
   ##############################################################################
   # Use our own plotPoints data if none is supplied
   ##############################################################################
-    if(!suppliedElsewhere("plotPoints", sim) && !suppliedElsewhere("drainageModel", sim)){
+  needsTraining <- is.null(sim$WB_VegBasedDrainageModel)
+  if (is.null(sim$plotPoints) && needsTraining){
     message("##############################################################################")   
     message("plotPoints not supplied.")   
     message("You must provide a CSV table with \"drainage\", \"latitude\", \"longitude\" ")
@@ -195,11 +237,12 @@ reComputeDrainageMap <- function(sim) {
   # the covariate back to the pixelGroupMap area
   ##############################################################################
   
-  # Make a buffer around the plot data
-  plotPoints100KmBuffers <- terra::aggregate(terra::buffer(sim$plotPoints, width = 100000))  # 1000 m buffer (if CRS is in meters)
-
-  # Merge it with the base extent polygon
-  plotAndPixelGroupArea <- terra::aggregate(rbind(plotPoints100KmBuffers, baseExtentPoly))
+  # A supplied model needs only study-area predictors, not training-plot coverage.
+  plotAndPixelGroupArea <- baseExtentPoly
+  if (needsTraining) {
+    plotPoints100KmBuffers <- terra::aggregate(terra::buffer(sim$plotPoints, width = 100000))
+    plotAndPixelGroupArea <- terra::aggregate(rbind(plotPoints100KmBuffers, baseExtentPoly))
+  }
 
   # mapView(plotAndPixelGroupArea)
   # writeVector(plotAndPixelGroupArea, file.path(getPaths()$cache, "plotAndPixelGroupArea.shp"), overwrite = TRUE)
@@ -462,70 +505,11 @@ reComputeDrainageMap <- function(sim) {
   #
   ##############################################################################
 
-  if (!suppliedElsewhere("WB_VegBasedDrainageModel", sim)){
-    message("##############################################################################")
-    message("WB_VegBasedDrainageModel not supplied.")
-    # List the covariates from which to extract values
-    # element's names are the names of sim maps to extract values from (e.g. sim$TWIMap)
-    # element values are the names of the column to create in the sim$plotPoints dataframe (e.g clay)
-    
-    covariateMapNameList = list(
-      twi = "TWIMap",
-      downslope_dist = "DownslopeDistMap",
-      aspect = "AspectMap",
-      clay = "WB_VBD_ClayMap",
-      sand = "WB_VBD_SandMap",
-      silt = "WB_VBD_SiltMap",
-      bd = "WB_VBD_BDMap",
-      ecoprov = "EcoProvincesMap"
-    )
-    
-    # If standtype is not part of the plot data, get the types from sim$WB_HartJohnstoneForestClassesMap
-    if (!"standtype" %in% names(sim$plotPoints)){
-      covariateMapNameList <- c(standtype = "WB_HartJohnstoneForestClassesMap", covariateMapList)
-    }
-    
-    covariateMapList <- setNames(
-      lapply(covariateMapNameList, function(nm) sim[[nm]]),
-      names(covariateMapNameList)
-    )
-
-    # Fit the model
-    sim$WB_VegBasedDrainageModel <- fit_WB_VegBasedDrainageModel(
-      plotPoints = sim$plotPoints,
-      covariateMapList = covariateMapList,
-      pixelDist = P(sim)$searchDistInPixelNb
-    )
-
-    # Crop covariate maps back to groupPixelMap now that the model is fitted and 
-    # we don't need to extract covariate values at plot points anymore.
-    # From now on, the module will, at each iteration step, use the model to predict 
-    # drainage from the list of covariate maps.
-    
-    # for (i in seq_along(covariateNamesToColumnNamesMap[names(covariateNamesToColumnNamesMap) != "WB_HartJohnstoneForestClassesMap"])) {
-    #   message("------------------------------------------------------------------------------")   
-    #   message("Cropping sim$", names(covariateNamesToColumnNamesMap)[i], " from the groupPixelMap + pointPlot area to the groupPixelMap area...")
-    #   sim[[names(covariateNamesToColumnNamesMap)[i]]] <- Cache(
-    #     postProcessTo,
-    #     sim[[names(covariateNamesToColumnNamesMap)[i]]],
-    #     cropTo = baseRast
-    #   )
-    # }
-    
-    for (mapName in names(covariateMapNameList)) {
-      #browser()
-      message("------------------------------------------------------------------------------")   
-      message("Cropping sim$", covariateMapNameList[[mapName]], " from the groupPixelMap + pointPlot area to the groupPixelMap area...")
-      sim[[covariateMapNameList[[mapName]]]] <- Cache(
-        postProcessTo(
-          sim[[covariateMapNameList[[mapName]]]],
-          cropTo = baseRast
-        )
-      )
-    }
-    
-    message("##############################################################################")
-  }
+  # Keep the full plot + study-area coverage until extraction/fitting succeeds.
+  # If stand types require the first classification, fitting is deferred to 8.6.
+  sim <- fitDrainageModelIfReady(sim, allowDefer = TRUE)
+  if (!is.null(sim$WB_VegBasedDrainageModel))
+    sim <- alignDrainagePredictionInputs(sim, baseRast)
   # ! ----- STOP EDITING ----- ! #
   return(invisible(sim))
 }

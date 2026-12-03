@@ -10,39 +10,33 @@ computeDrainageMap <- function(
     WB_VBD_BDMap,
     EcoProvincesMap 
 ){
-  newForestClassesMap <- HJForestClassesMap
-  # Merge WB_HartJohnstoneForestClassesMap well drained spruce and poorly drained 
-  # spruce together because WB_VegBasedDrainageModel can not be based on any
-  # drainage values (only on forest classes values independent of drainage)
-  if (any(values(newForestClassesMap) == 7, na.rm = TRUE)){
-    message("Some drainage qualified spruce values were found in WB_HartJohnstoneForestClassesMap.")
-    message("Merging them together into the spruce category before predicting WB_VegBasedDrainageMap...")
-    newForestClassesMap[newForestClassesMap == 7L] <- 6L
-    
-    levels(newForestClassesMap) <- data.frame(
-      value = c(1L, 2L, 3L, 4L, 5L, 6L),
-      class = c("deci", "mixed", "conimix", "jackpine", "larch", "spruce")
-    )
-    names(newForestClassesMap) <- "standtype"
+  if (is.null(WB_VegBasedDrainageModel))
+    stop("Drainage prediction requires a fitted WB_VegBasedDrainageModel.")
+  newForestClassesMap <- canonicalDrainageForest(HJForestClassesMap)
+  maps <- list(standtype = newForestClassesMap, twi = TWIMap,
+    downslope_dist = DownslopeDistMap, aspect = AspectMap, clay = WB_VBD_ClayMap,
+    sand = WB_VBD_SandMap, silt = WB_VBD_SiltMap, bd = WB_VBD_BDMap,
+    ecoprov = EcoProvincesMap)
+  for (nm in names(maps)) {
+    validateDrainageRaster(maps[[nm]], nm)
+    if (!terra::compareGeom(newForestClassesMap, maps[[nm]], stopOnError = FALSE))
+      stop("Drainage predictor geometry does not match forest map: ", nm)
   }
-  
-  predictors <- c(newForestClassesMap, 
-                  TWIMap,
-                  DownslopeDistMap,
-                  AspectMap,
-                  WB_VBD_ClayMap,
-                  WB_VBD_SandMap,
-                  WB_VBD_SiltMap,
-                  WB_VBD_BDMap,
-                  EcoProvincesMap
-  )
+  predictors <- do.call(c, unname(maps))
+  # Model columns must not depend on the names carried by incoming rasters.
+  names(predictors) <- names(maps)
+  workers <- parallel::makeCluster(4L)
+  on.exit(parallel::stopCluster(workers), add = TRUE)
+  # Prediction workers need the same project packages as the main R session.
+  parallel::clusterCall(workers, function(paths) .libPaths(paths), .libPaths())
   
   # Recompute the drainage map
   WB_VegBasedDrainageMap <- terra::predict(
     predictors, 
     WB_VegBasedDrainageModel, 
     na.rm = TRUE,
-    cores = 4
+    cores = workers,
+    cpkgs = c("caret", "randomForest")
   )
   
   # Convert to factor and add proper labels
@@ -53,6 +47,57 @@ computeDrainageMap <- function(
   # Assign it a name 
   names(WB_VegBasedDrainageMap) <- "drainage"
   return(WB_VegBasedDrainageMap)
+}
+
+validateDrainageRaster <- function(x, name) {
+  if (!inherits(x, "SpatRaster") || terra::nlyr(x) != 1L)
+    stop("Drainage requires one SpatRaster layer for ", name, ".")
+  invisible(x)
+}
+
+canonicalDrainageForest <- function(x) {
+  validateDrainageRaster(x, "WB_HartJohnstoneForestClassesMap")
+  # Arithmetic makes a local numeric raster, without modifying caller categories.
+  out <- x * 1
+  codes <- terra::values(out, mat = FALSE)
+  if (any(!is.na(codes) & !(codes %in% 1:7)))
+    stop("Forest map must contain only class codes 1 through 7 or NA.")
+  # Drainage-qualified spruce would feed the answer back into the predictors.
+  out[out == 7L] <- 6L
+  out <- terra::as.factor(out)
+  levels(out) <- data.frame(value = 1:6,
+    class = c("deci", "mixed", "conimix", "jackpine", "larch", "spruce"))
+  names(out) <- "standtype"
+  out
+}
+
+resolveDrainageInterval <- function(interval = NA_real_, coreInterval = NULL,
+                                   classifierInterval = NULL) {
+  valid <- function(x) is.numeric(x) && length(x) == 1L && is.finite(x) && x > 0
+  unspecified <- function(x) length(x) == 1L &&
+    (is.numeric(x) || is.logical(x)) && is.na(x) && !is.nan(x)
+  if (!is.null(coreInterval) && !valid(coreInterval))
+    stop("Biomass_core successionTimestep must be finite and positive.")
+  if (!is.null(classifierInterval)) {
+    if (unspecified(classifierInterval))
+      classifierInterval <- if (is.null(coreInterval)) 10 else coreInterval
+    if (!valid(classifierInterval)) stop("Classifier interval must be finite and positive.")
+    if (!is.null(coreInterval) && !isTRUE(all.equal(classifierInterval, coreInterval)))
+      stop("Classifier interval must match Biomass_core successionTimestep.")
+  }
+  # Follow the coupled modules unless an explicit matching interval was supplied.
+  target <- if (!is.null(coreInterval)) coreInterval else classifierInterval
+  if (unspecified(interval)) interval <- if (is.null(target)) 10 else target
+  if (!valid(interval)) stop("Drainage interval must be a single finite positive number (or NA).")
+  if (!is.null(target) && !isTRUE(all.equal(as.numeric(interval), as.numeric(target))))
+    stop("WB_VegBasedDrainageTimeStep must match the core/classifier interval.")
+  interval
+}
+
+drainagePredictorMaps <- function() {
+  c(twi = "TWIMap", downslope_dist = "DownslopeDistMap", aspect = "AspectMap",
+    clay = "WB_VBD_ClayMap", sand = "WB_VBD_SandMap", silt = "WB_VBD_SiltMap",
+    bd = "WB_VBD_BDMap", ecoprov = "EcoProvincesMap")
 }
 
 ##############################################################################
