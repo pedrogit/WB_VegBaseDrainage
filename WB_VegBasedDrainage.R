@@ -20,7 +20,13 @@ defineModule(sim, list(
     defineParameter("WB_VegBasedDrainageTimeStep", "numeric", NA_real_, NA, NA,
                     "Simulation time at which the drainage map is regenerated."),
     defineParameter("searchDistInPixelNb", "numeric", 1, NA, NA,
-                    "Distance, in number of pixel, to search for \"with value\" covariate values when plot points fall into NA pixels.")
+                    "Distance, in number of pixel, to search for \"with value\" covariate values when plot points fall into NA pixels."),
+    defineParameter("MRDEMPurge", "numeric", 7, NA, NA,
+                    paste("prepInputs purge option for the MRDEM download. The default (7) forces a fresh",
+                          "download of the 80 GB file on every run. Use 0 to reuse a verified local copy",
+                          "already present in the cache path.")),
+    defineParameter("MRDEMLocalOnly", "logical", FALSE, NA, NA,
+                    "Process only cachePath/mrdem-30-dtm.tif; never read or download the remote DEM.")
   ),
   inputObjects = rbind(
     expectsInput(objectName = "WB_HartJohnstoneForestClassesMap",
@@ -302,7 +308,22 @@ reComputeDrainageMap <- function(sim) {
     #   userTags = c(userTags, "MRDEMMap")
     # )
       
-    # Download and process the big thing
+    if (isTRUE(P(sim)$MRDEMLocalOnly)) {
+      # Bypass remote preparation entirely when only the verified local DEM is allowed.
+      localDem <- file.path(getPaths()$cachePath, "mrdem-30-dtm.tif")
+      if (!file.exists(localDem)) stop("Local-only MRDEM file is missing: ", localDem)
+      message("Processing MRDEM exclusively from local file: ", localDem)
+      sim$MRDEMMap <- reproducible::postProcessTo(
+        from = terra::rast(localDem),
+        cropTo = plotAndPixelGroupArea,
+        projectTo = plotAndPixelGroupAreaRast,
+        align_only = TRUE,
+        maskTo = plotAndPixelGroupArea,
+        method = "bilinear",
+        writeTo = plotAndPixelGroupAreaDemPath,
+        overwrite = TRUE
+      )
+    } else {
       sim$MRDEMMap <- Cache(
         prepInputs,
         url = extractURL("MRDEMMap", sim),
@@ -316,10 +337,11 @@ reComputeDrainageMap <- function(sim) {
         method = "bilinear",
         writeTo = plotAndPixelGroupAreaDemPath,
         userTags = c(userTags, "MRDEMMap"),
-        purge=7,
+        purge = P(sim)$MRDEMPurge,
         verbose = 3,
         overwrite = TRUE
       )
+    }
   }
   
   ##############################################################################
