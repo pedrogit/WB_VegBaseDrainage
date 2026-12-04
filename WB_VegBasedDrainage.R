@@ -316,7 +316,8 @@ reComputeDrainageMap <- function(sim) {
       localDem <- file.path(getPaths()$cachePath, "mrdem-30-dtm.tif")
       if (!file.exists(localDem)) stop("Local-only MRDEM file is missing: ", localDem)
       message("Processing MRDEM exclusively from local file: ", localDem)
-      sim$MRDEMMap <- reproducible::postProcessTo(
+      sim$MRDEMMap <- Cache(
+        reproducible::postProcessTo,
         from = terra::rast(localDem),
         cropTo = plotAndPixelGroupArea,
         projectTo = plotAndPixelGroupAreaRast,
@@ -324,7 +325,9 @@ reComputeDrainageMap <- function(sim) {
         maskTo = plotAndPixelGroupArea,
         method = "bilinear",
         writeTo = plotAndPixelGroupAreaDemPath,
-        overwrite = TRUE
+        overwrite = TRUE,
+        cachePath = getPaths()$cachePath,
+        userTags = c(userTags, "MRDEMMap", "local-only")
       )
     } else {
       sim$MRDEMMap <- Cache(

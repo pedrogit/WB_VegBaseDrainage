@@ -59,7 +59,7 @@ Racine, P., Caseiro Guilhem, A., Cumming, S.G. (2026) *WB_VegBasedDrainage: A Sp
 | MRDEMPurge | numeric | 7 | `prepInputs` purge option for MRDEM; the default forces a fresh approximately 80 GB download on every run. Use 0 to reuse a verified local copy in the cache. |
 | MRDEMLocalOnly | logical | `FALSE` | When MRDEM preparation is needed, process only `cachePath/mrdem-30-dtm.tif` and bypass remote DEM access. Initialization stops if this file is missing. |
 
-Local-only applies to the DEM, not to other inputs: missing soil and ecoprovince data may still require network access. If all three terrain derivatives are supplied, MRDEM preparation is unnecessary. Currently, supplying `MRDEMMap` alone while requesting a missing derivative can fail because the DEM path used by derivative generation is only defined in the MRDEM preparation branch; supply the derivatives too or let the module prepare MRDEM.
+Local-only DEM processing is cached in `cachePath`, including the local source raster and processing arguments in the cache key. Cache lookup still fingerprints the approximately 80 GB source file, which can take several minutes even on a hit. Local-only applies to the DEM, not to other inputs: missing soil and ecoprovince data may still require network access. If all three terrain derivatives are supplied, MRDEM preparation is unnecessary. Currently, supplying `MRDEMMap` alone while requesting a missing derivative can fail because the DEM path used by derivative generation is only defined in the MRDEM preparation branch; supply the derivatives too or let the module prepare MRDEM.
 
 
 ### Expected Module Inputs
