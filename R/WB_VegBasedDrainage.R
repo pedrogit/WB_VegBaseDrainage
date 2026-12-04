@@ -1,26 +1,37 @@
 computeDrainageMap <- function(
-    WB_VegBasedDrainageModel,
-    HJForestClassesMap,
-    TWIMap,
-    DownslopeDistMap,
-    AspectMap,
-    WB_VBD_ClayMap,
-    WB_VBD_SandMap,
-    WB_VBD_SiltMap,
-    WB_VBD_BDMap,
-    EcoProvincesMap 
-){
-  if (is.null(WB_VegBasedDrainageModel))
+  WB_VegBasedDrainageModel,
+  HJForestClassesMap,
+  TWIMap,
+  DownslopeDistMap,
+  AspectMap,
+  WB_VBD_ClayMap,
+  WB_VBD_SandMap,
+  WB_VBD_SiltMap,
+  WB_VBD_BDMap,
+  EcoProvincesMap
+) {
+  if (is.null(WB_VegBasedDrainageModel)) {
     stop("Drainage prediction requires a fitted WB_VegBasedDrainageModel.")
+  }
   newForestClassesMap <- canonicalDrainageForest(HJForestClassesMap)
-  maps <- list(standtype = newForestClassesMap, twi = TWIMap,
-    downslope_dist = DownslopeDistMap, aspect = AspectMap, clay = WB_VBD_ClayMap,
-    sand = WB_VBD_SandMap, silt = WB_VBD_SiltMap, bd = WB_VBD_BDMap,
-    ecoprov = EcoProvincesMap)
+  maps <- list(
+    standtype = newForestClassesMap,
+    twi = TWIMap,
+    downslope_dist = DownslopeDistMap,
+    aspect = AspectMap,
+    clay = WB_VBD_ClayMap,
+    sand = WB_VBD_SandMap,
+    silt = WB_VBD_SiltMap,
+    bd = WB_VBD_BDMap,
+    ecoprov = EcoProvincesMap
+  )
   for (nm in names(maps)) {
     validateDrainageRaster(maps[[nm]], nm)
-    if (!terra::compareGeom(newForestClassesMap, maps[[nm]], stopOnError = FALSE))
+    if (
+      !terra::compareGeom(newForestClassesMap, maps[[nm]], stopOnError = FALSE)
+    ) {
       stop("Drainage predictor geometry does not match forest map: ", nm)
+    }
   }
   predictors <- do.call(c, unname(maps))
   # Model columns must not depend on the names carried by incoming rasters.
@@ -29,29 +40,32 @@ computeDrainageMap <- function(
   on.exit(parallel::stopCluster(workers), add = TRUE)
   # Prediction workers need the same project packages as the main R session.
   parallel::clusterCall(workers, function(paths) .libPaths(paths), .libPaths())
-  
+
   # Recompute the drainage map
   WB_VegBasedDrainageMap <- terra::predict(
-    predictors, 
-    WB_VegBasedDrainageModel, 
+    predictors,
+    WB_VegBasedDrainageModel,
     na.rm = TRUE,
     cores = workers,
     cpkgs = c("caret", "randomForest")
   )
-  
+
   # Convert to factor and add proper labels
   WB_VegBasedDrainageMap <- terra::as.factor(WB_VegBasedDrainageMap)
-  levels(WB_VegBasedDrainageMap) <- data.frame(value = c(1, 2),
-                                               class = c("poorly.drained", "well.drained"))
-  
-  # Assign it a name 
+  levels(WB_VegBasedDrainageMap) <- data.frame(
+    value = c(1, 2),
+    class = c("poorly.drained", "well.drained")
+  )
+
+  # Assign it a name
   names(WB_VegBasedDrainageMap) <- "drainage"
   return(WB_VegBasedDrainageMap)
 }
 
 validateDrainageRaster <- function(x, name) {
-  if (!inherits(x, "SpatRaster") || terra::nlyr(x) != 1L)
+  if (!inherits(x, "SpatRaster") || terra::nlyr(x) != 1L) {
     stop("Drainage requires one SpatRaster layer for ", name, ".")
+  }
   invisible(x)
 }
 
@@ -60,97 +74,142 @@ canonicalDrainageForest <- function(x) {
   # Arithmetic makes a local numeric raster, without modifying caller categories.
   out <- x * 1
   codes <- terra::values(out, mat = FALSE)
-  if (any(!is.na(codes) & !(codes %in% 1:7)))
+  if (any(!is.na(codes) & !(codes %in% 1:7))) {
     stop("Forest map must contain only class codes 1 through 7 or NA.")
+  }
   # Drainage-qualified spruce would feed the answer back into the predictors.
   out[out == 7L] <- 6L
   out <- terra::as.factor(out)
-  levels(out) <- data.frame(value = 1:6,
-    class = c("deci", "mixed", "conimix", "jackpine", "larch", "spruce"))
+  levels(out) <- data.frame(
+    value = 1:6,
+    class = c("deci", "mixed", "conimix", "jackpine", "larch", "spruce")
+  )
   names(out) <- "standtype"
   out
 }
 
-resolveDrainageInterval <- function(interval = NA_real_, coreInterval = NULL,
-                                   classifierInterval = NULL) {
+resolveDrainageInterval <- function(
+  interval = NA_real_,
+  coreInterval = NULL,
+  classifierInterval = NULL
+) {
   valid <- function(x) is.numeric(x) && length(x) == 1L && is.finite(x) && x > 0
-  unspecified <- function(x) length(x) == 1L &&
-    (is.numeric(x) || is.logical(x)) && is.na(x) && !is.nan(x)
-  if (!is.null(coreInterval) && !valid(coreInterval))
+  unspecified <- function(x) {
+    length(x) == 1L &&
+      (is.numeric(x) || is.logical(x)) &&
+      is.na(x) &&
+      !is.nan(x)
+  }
+  if (!is.null(coreInterval) && !valid(coreInterval)) {
     stop("Biomass_core successionTimestep must be finite and positive.")
+  }
   if (!is.null(classifierInterval)) {
-    if (unspecified(classifierInterval))
+    if (unspecified(classifierInterval)) {
       classifierInterval <- if (is.null(coreInterval)) 10 else coreInterval
-    if (!valid(classifierInterval)) stop("Classifier interval must be finite and positive.")
-    if (!is.null(coreInterval) && !isTRUE(all.equal(classifierInterval, coreInterval)))
+    }
+    if (!valid(classifierInterval)) {
+      stop("Classifier interval must be finite and positive.")
+    }
+    if (
+      !is.null(coreInterval) &&
+        !isTRUE(all.equal(classifierInterval, coreInterval))
+    ) {
       stop("Classifier interval must match Biomass_core successionTimestep.")
+    }
   }
   # Follow the coupled modules unless an explicit matching interval was supplied.
   target <- if (!is.null(coreInterval)) coreInterval else classifierInterval
-  if (unspecified(interval)) interval <- if (is.null(target)) 10 else target
-  if (!valid(interval)) stop("Drainage interval must be a single finite positive number (or NA).")
-  if (!is.null(target) && !isTRUE(all.equal(as.numeric(interval), as.numeric(target))))
+  if (unspecified(interval)) {
+    interval <- if (is.null(target)) 10 else target
+  }
+  if (!valid(interval)) {
+    stop("Drainage interval must be a single finite positive number (or NA).")
+  }
+  if (
+    !is.null(target) &&
+      !isTRUE(all.equal(as.numeric(interval), as.numeric(target)))
+  ) {
     stop("WB_VegBasedDrainageTimeStep must match the core/classifier interval.")
+  }
   interval
 }
 
 drainagePredictorMaps <- function() {
-  c(twi = "TWIMap", downslope_dist = "DownslopeDistMap", aspect = "AspectMap",
-    clay = "WB_VBD_ClayMap", sand = "WB_VBD_SandMap", silt = "WB_VBD_SiltMap",
-    bd = "WB_VBD_BDMap", ecoprov = "EcoProvincesMap")
+  c(
+    twi = "TWIMap",
+    downslope_dist = "DownslopeDistMap",
+    aspect = "AspectMap",
+    clay = "WB_VBD_ClayMap",
+    sand = "WB_VBD_SandMap",
+    silt = "WB_VBD_SiltMap",
+    bd = "WB_VBD_BDMap",
+    ecoprov = "EcoProvincesMap"
+  )
 }
 
 ##############################################################################
 # Function to read and clean the plot data used to fit the WB_VegBasedDrainageModel
 ##############################################################################
 getAndcleanPlotData <- function(plotFile, crs) {
-    plotDF <- read.csv(plotFile)
+  plotDF <- read.csv(plotFile)
 
-    # Purge standtype of drainage info
-    if ("standtype" %in% names(plotDF)){
-      plotDF$standtype <- sub("Poorly-drained ", "", plotDF$standtype)
-      plotDF$standtype <- sub("Well-drained ", "", plotDF$standtype)
-    }
-
-    # Convert character columns to factor and fix values (factor names)
-    plotDF[] <- lapply(plotDF, function(col){
-    newCol <- col
-      if (is.character(newCol)) {
-        newCol <- factor(newCol)
-        levels(newCol) <- make.names(levels(newCol))
-      }
-      newCol
-    })
-
-    # Reassign factors to match WB_HartJohnstone classification used in the 
-    # WB_WB_HartJohnstoneClasse module
-    labels = c("deci", "mixed", "conimix", "jackpine", "larch", "spruce", "nonforested")
-    # levels = c(1L, 2L, 3L, 4L, 5L, 6L, 7L)
-    new_codes <- c(3L, 1L, 2L, 4L, 5L, 7L, 6L)[as.integer(plotDF$standtype)]
-    
-    # Assign new codes and levels
-    # plotDF$standtype <- factor(new_codes, levels = 1:7, labels = terra::levels(plotDF$standtype))
-    plotDF$standtype <- factor(new_codes, levels = 1:7, labels = labels)
-    
-    # Convert the dataframe to a SpatVector object
-    plotPoints <- vect(plotDF, geom = c("Longitude", "Latitude"), crs = "EPSG:4326")  # WGS84
-    plotPoints <- project(plotPoints, crs)
-
-    return(plotPoints)
+  # Purge standtype of drainage info
+  if ("standtype" %in% names(plotDF)) {
+    plotDF$standtype <- sub("Poorly-drained ", "", plotDF$standtype)
+    plotDF$standtype <- sub("Well-drained ", "", plotDF$standtype)
   }
+
+  # Convert character columns to factor and fix values (factor names)
+  plotDF[] <- lapply(plotDF, function(col) {
+    newCol <- col
+    if (is.character(newCol)) {
+      newCol <- factor(newCol)
+      levels(newCol) <- make.names(levels(newCol))
+    }
+    newCol
+  })
+
+  # Reassign factors to match WB_HartJohnstone classification used in the
+  # WB_WB_HartJohnstoneClasse module
+  labels <- c(
+    "deci",
+    "mixed",
+    "conimix",
+    "jackpine",
+    "larch",
+    "spruce",
+    "nonforested"
+  )
+  # levels = c(1L, 2L, 3L, 4L, 5L, 6L, 7L)
+  new_codes <- c(3L, 1L, 2L, 4L, 5L, 7L, 6L)[as.integer(plotDF$standtype)]
+
+  # Assign new codes and levels
+  # plotDF$standtype <- factor(new_codes, levels = 1:7, labels = terra::levels(plotDF$standtype))
+  plotDF$standtype <- factor(new_codes, levels = 1:7, labels = labels)
+
+  # Convert the dataframe to a SpatVector object
+  plotPoints <- vect(
+    plotDF,
+    geom = c("Longitude", "Latitude"),
+    crs = "EPSG:4326"
+  ) # WGS84
+  plotPoints <- project(plotPoints, crs)
+
+  return(plotPoints)
+}
 
 ##############################################################################
 # Define a wrapper function around whitebox functions to make their arguments
 # and result cacheable
 ##############################################################################
-cacheableWhiteboxFct <- function(fun_name, ...){
+cacheableWhiteboxFct <- function(fun_name, ...) {
   dots <- list(...)
   dots["cacheable_input"] <- NULL
   # output <- dots$output
   # dots["output"] <- NULL
   # do.call(fun_name, output = output, dots)
   do.call(fun_name, dots)
-  return (rast(dots$output))
+  return(rast(dots$output))
 }
 
 ##############################################################################
@@ -165,7 +224,7 @@ generateTWIMap <- function(
   final_twi_path,
   cachePath,
   userTags = NULL
-){
+) {
   message("Computing TWIMap (1/4) from MRDEMMap: Filling depressions...")
   dep <- Cache(
     cacheableWhiteboxFct,
@@ -177,7 +236,9 @@ generateTWIMap <- function(
     userTags = c(userTags, "plotAndPixelGroupAreaDem_filled.tif")
   )
 
-  message("------------------------------------------------------------------------------")   
+  message(
+    "------------------------------------------------------------------------------"
+  )
   message("Computing TWIMap (2/4) from MRDEMMap: Computing slopes...")
   slope <- Cache(
     cacheableWhiteboxFct,
@@ -189,8 +250,10 @@ generateTWIMap <- function(
     cachePath = cachePath,
     userTags = c(userTags, "plotAndPixelGroupAreaDem_slope.tif")
   )
-  
-  message("------------------------------------------------------------------------------")   
+
+  message(
+    "------------------------------------------------------------------------------"
+  )
   message("Computing TWIMap (3/4) from MRDEMMap: Flow accumulation...")
   flow <- Cache(
     cacheableWhiteboxFct,
@@ -202,8 +265,10 @@ generateTWIMap <- function(
     cachePath = cachePath,
     userTags = c(userTags, "plotAndPixelGroupAreaDem_flowAccum.tif")
   )
-  
-  message("------------------------------------------------------------------------------")   
+
+  message(
+    "------------------------------------------------------------------------------"
+  )
   message("Computing TWIMap (4/4) from MRDEMMap: Final step...")
   # The final result is not cached. It is the responsability of the caller to cache the result.
   TWIMap <- cacheableWhiteboxFct(
@@ -214,7 +279,7 @@ generateTWIMap <- function(
     output = final_twi_path
   )
   names(TWIMap) <- "twi"
-  return (TWIMap)
+  return(TWIMap)
 }
 
 ##############################################################################
@@ -229,71 +294,84 @@ generateDownslopeDistMap <- function(
   downslope_dist_path,
   cachePath,
   userTags = NULL
-){
-    message("Computing DownslopeDistMap (1/4) from MRDEMMap: Breaching depressions...")
-    breach_dep <- Cache(
-      cacheableWhiteboxFct,
-      cacheable_input = dem,
-      fun_name = "wbt_breach_depressions_least_cost",
-      dem = dem_path,
-      dist = 3,
-      output = dem_breach_filled_path,
-      cachePath = cachePath,
-      userTags = c(userTags, "plotAndPixelGroupAreaDem_breachFilledDep.tif")
-    )
-    
-    message("------------------------------------------------------------------------------")   
-    message("Computing DownslopeDistMap (2/4) from MRDEMMap: Flow accumulation from breach filled...")
-    flow <- Cache(
-      cacheableWhiteboxFct,
-      cacheable_input = breach_dep,
-      fun_name = "wbt_d8_flow_accumulation",
-      input = dem_breach_filled_path,
-      output = bf_flow_acc_path,
-      out_type = "cells",
-      cachePath = cachePath,
-      userTags = c(userTags, "plotAndPixelGroupAreaDem_breachFilledFlowAccum.tif")
-    )
-    
-    message("------------------------------------------------------------------------------")   
-    message("Computing DownslopeDistMap (3/4) from MRDEMMap: Extract streams...")
-    streams <- Cache(
-      cacheableWhiteboxFct,
-      cacheable_input = flow,
-      fun_name = "wbt_extract_streams",
-      flow_accum = bf_flow_acc_path,
-      output = streams_path,
-      threshold = 1000,
-      cachePath = cachePath,
-      userTags = c(userTags, "plotAndPixelGroupAreaDem_streams.tif")
-    )
+) {
+  message(
+    "Computing DownslopeDistMap (1/4) from MRDEMMap: Breaching depressions..."
+  )
+  breach_dep <- Cache(
+    cacheableWhiteboxFct,
+    cacheable_input = dem,
+    fun_name = "wbt_breach_depressions_least_cost",
+    dem = dem_path,
+    dist = 3,
+    output = dem_breach_filled_path,
+    cachePath = cachePath,
+    userTags = c(userTags, "plotAndPixelGroupAreaDem_breachFilledDep.tif")
+  )
 
-    message("------------------------------------------------------------------------------")   
-    message("Computing DownslopeDistMap (4/4) from MRDEMMap: Final step...")
-    # The final result is not cached. It is the responsability of the caller to cache the result.
-    downslopeDistMap <- cacheableWhiteboxFct(
-      cacheable_input = breach_dep + streams,
-      fun_name = "wbt_downslope_distance_to_stream",
-      dem = dem_breach_filled_path,
-      streams = streams_path,
-      output = downslope_dist_path
-    )
-    names(downslopeDistMap) <- "downslope_dist"
-    return (downslopeDistMap)
+  message(
+    "------------------------------------------------------------------------------"
+  )
+  message(
+    "Computing DownslopeDistMap (2/4) from MRDEMMap: Flow accumulation from breach filled..."
+  )
+  flow <- Cache(
+    cacheableWhiteboxFct,
+    cacheable_input = breach_dep,
+    fun_name = "wbt_d8_flow_accumulation",
+    input = dem_breach_filled_path,
+    output = bf_flow_acc_path,
+    out_type = "cells",
+    cachePath = cachePath,
+    userTags = c(userTags, "plotAndPixelGroupAreaDem_breachFilledFlowAccum.tif")
+  )
+
+  message(
+    "------------------------------------------------------------------------------"
+  )
+  message("Computing DownslopeDistMap (3/4) from MRDEMMap: Extract streams...")
+  streams <- Cache(
+    cacheableWhiteboxFct,
+    cacheable_input = flow,
+    fun_name = "wbt_extract_streams",
+    flow_accum = bf_flow_acc_path,
+    output = streams_path,
+    threshold = 1000,
+    cachePath = cachePath,
+    userTags = c(userTags, "plotAndPixelGroupAreaDem_streams.tif")
+  )
+
+  message(
+    "------------------------------------------------------------------------------"
+  )
+  message("Computing DownslopeDistMap (4/4) from MRDEMMap: Final step...")
+  # The final result is not cached. It is the responsability of the caller to cache the result.
+  downslopeDistMap <- cacheableWhiteboxFct(
+    cacheable_input = breach_dep + streams,
+    fun_name = "wbt_downslope_distance_to_stream",
+    dem = dem_breach_filled_path,
+    streams = streams_path,
+    output = downslope_dist_path
+  )
+  names(downslopeDistMap) <- "downslope_dist"
+  return(downslopeDistMap)
 }
 
 ##############################################################################
-# Define a wrapper around gdalTranslate for this specific dataset so it's 
+# Define a wrapper around gdalTranslate for this specific dataset so it's
 # output becomes cacheable
 ##############################################################################
-cacheableGdalTranslateVRT <- function(mapName, destinationPath){
-  baseURL="/vsicurl?max_retry=3&retry_delay=1&list_dir=no&url=https://files.isric.org/soilgrids/latest/data/"
+cacheableGdalTranslateVRT <- function(mapName, destinationPath) {
+  baseURL <- "/vsicurl?max_retry=3&retry_delay=1&list_dir=no&url=https://files.isric.org/soilgrids/latest/data/"
   vrt_rast <- rast(paste0(baseURL, mapName, "/", mapName, "_0-5cm_mean.vrt"))
   cropped_rast <- crop(vrt_rast, ext(-13597717, -10879995, 5233135, 7513741))
-  
-  processedFilePath <- file.path(destinationPath, paste0('SoilGrids_', mapName, "_0-5cm_mean.tif"))
+
+  processedFilePath <- file.path(
+    destinationPath,
+    paste0('SoilGrids_', mapName, "_0-5cm_mean.tif")
+  )
   writeRaster(cropped_rast, processedFilePath, overwrite = TRUE)
-  
+
   return(rast(processedFilePath))
 }
 
@@ -303,22 +381,55 @@ cacheableGdalTranslateVRT <- function(mapName, destinationPath){
 writeSoilGridsFloatInput <- function(from, filename) {
   # UInt32's maximum-value NoData code can leak into disk-backed reprojection.
   # Re-encode missing cells before any interpolation, not after it.
-  terra::writeRaster(from, filename, datatype = "FLT4S", NAflag = -9999,
-                     gdal = c("COMPRESS=LZW", "TILED=YES"), overwrite = FALSE)
+  terra::writeRaster(
+    from,
+    filename,
+    datatype = "FLT4S",
+    NAflag = -9999,
+    gdal = c("COMPRESS=LZW", "TILED=YES"),
+    overwrite = FALSE
+  )
 }
 
-cansisValidProvinces <- c("AB", "BC", "MB", "NB", "NL", "NS", "NT", "NU", "ON", "PE", "QC", "SK", "YT")
+cansisValidProvinces <- c(
+  "AB",
+  "BC",
+  "MB",
+  "NB",
+  "NL",
+  "NS",
+  "NT",
+  "NU",
+  "ON",
+  "PE",
+  "QC",
+  "SK",
+  "YT"
+)
 
 cansisProvincialFileName <- function(mapName, province, depth = "X0_5_cm") {
   province <- toupper(trimws(as.character(province)))
-  if (length(province) != 1L || is.na(province) || !(province %in% cansisValidProvinces))
-    stop("Unsupported Canadian province/territory code for CANSIS: ", paste(province, collapse = ", "))
+  if (
+    length(province) != 1L ||
+      is.na(province) ||
+      !(province %in% cansisValidProvinces)
+  ) {
+    stop(
+      "Unsupported Canadian province/territory code for CANSIS: ",
+      paste(province, collapse = ", ")
+    )
+  }
   # AAFC's griddedSoilsCanada uses a hyphen for YT and an underscore for all other jurisdictions.
   periodTag <- if (identical(province, "YT")) "1980-2000v1" else "1980_2000v1"
   paste0(mapName, "_", depth, "_100m", periodTag, "_", province, ".tif")
 }
 
-getCANSISProvinceCodes <- function(area, provinces = NULL, bufferMeters = 10000, cachePath = tempdir()) {
+getCANSISProvinceCodes <- function(
+  area,
+  provinces = NULL,
+  bufferMeters = 10000,
+  cachePath = tempdir()
+) {
   if (inherits(area, "SpatRaster")) {
     area <- terra::as.polygons(terra::ext(area), crs = terra::crs(area))
   } else if (!inherits(area, "SpatVector")) {
@@ -326,9 +437,14 @@ getCANSISProvinceCodes <- function(area, provinces = NULL, bufferMeters = 10000,
   }
 
   if (is.null(provinces)) {
-    if (requireNamespace("rnaturalearth", quietly = TRUE) &&
-        requireNamespace("rnaturalearthhires", quietly = TRUE)) {
-      provinces <- terra::vect(rnaturalearth::ne_states(country = "canada", returnclass = "sf"))
+    if (
+      requireNamespace("rnaturalearth", quietly = TRUE) &&
+        requireNamespace("rnaturalearthhires", quietly = TRUE)
+    ) {
+      provinces <- terra::vect(rnaturalearth::ne_states(
+        country = "canada",
+        returnclass = "sf"
+      ))
     } else {
       ne <- reproducible::prepInputs(
         url = "https://naturalearth.s3.amazonaws.com/10m_cultural/ne_10m_admin_1_states_provinces.zip",
@@ -343,8 +459,12 @@ getCANSISProvinceCodes <- function(area, provinces = NULL, bufferMeters = 10000,
   }
 
   # Include nearby jurisdictions so edge pixels have soil coverage after resampling.
-  searchArea <- if (is.numeric(bufferMeters) && length(bufferMeters) == 1L &&
-                    is.finite(bufferMeters) && bufferMeters > 0) {
+  searchArea <- if (
+    is.numeric(bufferMeters) &&
+      length(bufferMeters) == 1L &&
+      is.finite(bufferMeters) &&
+      bufferMeters > 0
+  ) {
     terra::buffer(area, width = bufferMeters)
   } else {
     area
@@ -354,8 +474,11 @@ getCANSISProvinceCodes <- function(area, provinces = NULL, bufferMeters = 10000,
   }
 
   hits <- apply(terra::relate(provinces, searchArea, "intersects"), 1L, any)
-  if (!any(hits))
-    stop("Study/plot area does not intersect any Canadian province or territory for CANSIS download.")
+  if (!any(hits)) {
+    stop(
+      "Study/plot area does not intersect any Canadian province or territory for CANSIS download."
+    )
+  }
 
   matched <- provinces[hits, ]
   codes <- if ("postal" %in% names(matched)) {
@@ -363,26 +486,49 @@ getCANSISProvinceCodes <- function(area, provinces = NULL, bufferMeters = 10000,
   } else if ("iso_3166_2" %in% names(matched)) {
     sub("^CA-", "", as.character(matched$iso_3166_2))
   } else {
-    stop("Province boundary layer must contain a 'postal' or 'iso_3166_2' column.")
+    stop(
+      "Province boundary layer must contain a 'postal' or 'iso_3166_2' column."
+    )
   }
   codes <- sort(unique(toupper(trimws(codes))))
   codes <- codes[!is.na(codes) & nzchar(codes)]
   unknown <- setdiff(codes, cansisValidProvinces)
-  if (length(unknown))
-    stop("Unexpected province/territory codes from boundary intersection: ", paste(unknown, collapse = ", "))
-  if (!length(codes))
-    stop("Could not resolve any valid Canadian province/territory codes for CANSIS download.")
+  if (length(unknown)) {
+    stop(
+      "Unexpected province/territory codes from boundary intersection: ",
+      paste(unknown, collapse = ", ")
+    )
+  }
+  if (!length(codes)) {
+    stop(
+      "Could not resolve any valid Canadian province/territory codes for CANSIS download."
+    )
+  }
   codes
 }
 
-downloadCANSISProvincialFile <- function(url, destFile, overwrite = FALSE, maxAttempts = 3L) {
+downloadCANSISProvincialFile <- function(
+  url,
+  destFile,
+  overwrite = FALSE,
+  maxAttempts = 3L
+) {
   dir.create(dirname(destFile), recursive = TRUE, showWarnings = FALSE)
-  if (!isTRUE(overwrite) && file.exists(destFile) && isTRUE(file.info(destFile)$size > 0)) {
-    readable <- tryCatch({
-      r <- terra::rast(destFile)
-      terra::nlyr(r) >= 1L
-    }, error = function(e) FALSE)
-    if (isTRUE(readable)) return(destFile)
+  if (
+    !isTRUE(overwrite) &&
+      file.exists(destFile) &&
+      isTRUE(file.info(destFile)$size > 0)
+  ) {
+    readable <- tryCatch(
+      {
+        r <- terra::rast(destFile)
+        terra::nlyr(r) >= 1L
+      },
+      error = function(e) FALSE
+    )
+    if (isTRUE(readable)) {
+      return(destFile)
+    }
     unlink(destFile)
   }
 
@@ -391,7 +537,9 @@ downloadCANSISProvincialFile <- function(url, destFile, overwrite = FALSE, maxAt
   on.exit(if (file.exists(tmpFile)) unlink(tmpFile), add = TRUE)
   lastError <- NULL
   for (attempt in seq_len(maxAttempts)) {
-    if (file.exists(tmpFile)) unlink(tmpFile)
+    if (file.exists(tmpFile)) {
+      unlink(tmpFile)
+    }
     # agriculture.canada.ca resets Windows Schannel TLS handshakes when ALPN is advertised.
     handle <- curl::new_handle(
       ssl_enable_alpn = FALSE,
@@ -399,42 +547,73 @@ downloadCANSISProvincialFile <- function(url, destFile, overwrite = FALSE, maxAt
       connecttimeout = 60L,
       timeout = 1800L
     )
-    ok <- tryCatch({
-      curl::curl_download(url = url, destfile = tmpFile, mode = "wb", handle = handle)
-      r <- terra::rast(tmpFile)
-      stopifnot(terra::nlyr(r) >= 1L)
-      TRUE
-    }, error = function(e) {
-      lastError <<- e
-      FALSE
-    })
+    ok <- tryCatch(
+      {
+        curl::curl_download(
+          url = url,
+          destfile = tmpFile,
+          mode = "wb",
+          handle = handle
+        )
+        r <- terra::rast(tmpFile)
+        stopifnot(terra::nlyr(r) >= 1L)
+        TRUE
+      },
+      error = function(e) {
+        lastError <<- e
+        FALSE
+      }
+    )
     if (isTRUE(ok)) {
-      if (file.exists(destFile)) unlink(destFile)
+      if (file.exists(destFile)) {
+        unlink(destFile)
+      }
       if (!file.rename(tmpFile, destFile)) {
-        if (!file.copy(tmpFile, destFile, overwrite = TRUE))
-          stop("Downloaded CANSIS file could not be moved into place: ", destFile)
+        if (!file.copy(tmpFile, destFile, overwrite = TRUE)) {
+          stop(
+            "Downloaded CANSIS file could not be moved into place: ",
+            destFile
+          )
+        }
         unlink(tmpFile)
       }
       return(destFile)
     }
     if (attempt < maxAttempts) Sys.sleep(2 * attempt)
   }
-  stop("Failed to download CANSIS raster ", url, " after ", maxAttempts, " attempts: ",
-       conditionMessage(lastError))
+  stop(
+    "Failed to download CANSIS raster ",
+    url,
+    " after ",
+    maxAttempts,
+    " attempts: ",
+    conditionMessage(lastError)
+  )
 }
 
 mergeCANSISProvincialRasters <- function(files, vrtFile) {
-  if (!length(files) || !all(file.exists(files)))
+  if (!length(files) || !all(file.exists(files))) {
     stop("All provincial CANSIS raster files must exist before merging.")
-  if (length(files) == 1L) return(terra::rast(files[1L]))
+  }
+  if (length(files) == 1L) {
+    return(terra::rast(files[1L]))
+  }
 
   rasters <- lapply(files, terra::rast)
   ref <- rasters[[1L]]
-  aligned <- all(vapply(rasters[-1L], function(r) {
-    terra::same.crs(ref, r) &&
-      isTRUE(all.equal(terra::res(ref), terra::res(r), tolerance = 1e-6)) &&
-      isTRUE(all.equal(terra::origin(ref), terra::origin(r), tolerance = 1e-6))
-  }, logical(1)))
+  aligned <- all(vapply(
+    rasters[-1L],
+    function(r) {
+      terra::same.crs(ref, r) &&
+        isTRUE(all.equal(terra::res(ref), terra::res(r), tolerance = 1e-6)) &&
+        isTRUE(all.equal(
+          terra::origin(ref),
+          terra::origin(r),
+          tolerance = 1e-6
+        ))
+    },
+    logical(1)
+  ))
 
   if (aligned) {
     # A virtual mosaic keeps aligned provincial tiles on disk instead of copying them.
@@ -454,32 +633,57 @@ getAndPatchCANSISSoilMap <- function(
   destinationPath,
   cachePath,
   userTags = NULL
-){
+) {
   varMapName <- paste0("WB_VBD_", mapName, "Map") # e.g. WB_VBD_clayMap
-  message("Downloading/merging/cropping/reprojecting/resampling and masking ", varMapName, "...")
+  message(
+    "Downloading/merging/cropping/reprojecting/resampling and masking ",
+    varMapName,
+    "..."
+  )
 
   baseURL <- "https://agriculture.canada.ca/atlas/data_donnees/griddedSoilsCanada/data_donnees/raster"
   nameEnd <- "_X0_5_cm_100m1980-2000v1"
   ext <- ".tif"
 
-  provinces <- getCANSISProvinceCodes(plotAndPixelGroupArea, cachePath = cachePath)
-  message("Resolved CANSIS ", mapName, " provinces: ", paste(provinces, collapse = ", "))
+  provinces <- getCANSISProvinceCodes(
+    plotAndPixelGroupArea,
+    cachePath = cachePath
+  )
+  message(
+    "Resolved CANSIS ",
+    mapName,
+    " provinces: ",
+    paste(provinces, collapse = ", ")
+  )
 
-  provFiles <- vapply(provinces, function(prov) {
-    fileName <- cansisProvincialFileName(mapName, prov)
-    destFile <- file.path(destinationPath, fileName)
-    url <- paste0(baseURL, "/", mapName, "/", fileName)
-    message("Downloading CANSIS ", mapName, " (", prov, "): ", fileName)
-    downloadCANSISProvincialFile(url = url, destFile = destFile)
-  }, character(1))
+  provFiles <- vapply(
+    provinces,
+    function(prov) {
+      fileName <- cansisProvincialFileName(mapName, prov)
+      destFile <- file.path(destinationPath, fileName)
+      url <- paste0(baseURL, "/", mapName, "/", fileName)
+      message("Downloading CANSIS ", mapName, " (", prov, "): ", fileName)
+      downloadCANSISProvincialFile(url = url, destFile = destFile)
+    },
+    character(1)
+  )
 
   vrtFile <- file.path(
     destinationPath,
-    paste0("CANSIS_", mapName, "_X0_5_cm_100m_", paste(provinces, collapse = "_"), ".vrt")
+    paste0(
+      "CANSIS_",
+      mapName,
+      "_X0_5_cm_100m_",
+      paste(provinces, collapse = "_"),
+      ".vrt"
+    )
   )
   mergedCansis <- mergeCANSISProvincialRasters(provFiles, vrtFile = vrtFile)
 
-  postProcessedPath <- file.path(destinationPath, paste0("CANSIS_", mapName, nameEnd, "_postProcessed", ext))
+  postProcessedPath <- file.path(
+    destinationPath,
+    paste0("CANSIS_", mapName, nameEnd, "_postProcessed", ext)
+  )
   rast <- Cache(
     postProcess,
     mergedCansis,
@@ -489,11 +693,14 @@ getAndPatchCANSISSoilMap <- function(
     writeTo = postProcessedPath,
     method = "bilinear",
     cachePath = cachePath,
-    userTags = c(userTags, paste0("CANSIS_", mapName, nameEnd, "_postProcessed", ext),
-                 paste(provinces, collapse = "_")),
+    userTags = c(
+      userTags,
+      paste0("CANSIS_", mapName, nameEnd, "_postProcessed", ext),
+      paste(provinces, collapse = "_")
+    ),
     overwrite = TRUE
   )
-  
+
   # Ensure the raster variable has the right name
   names(rast) <- tolower(mapName)
 
@@ -502,7 +709,9 @@ getAndPatchCANSISSoilMap <- function(
   # https://www.isric.org/explore/soilgrids
   # https://files.isric.org/soilgrids/latest/data/
   SGMapName <- equivSoilGridsMaps[[which(CANSISMapToProcess == mapName)]]
-  message("------------------------------------------------------------------------------")   
+  message(
+    "------------------------------------------------------------------------------"
+  )
   message("Downloading SoilGrids ", SGMapName, "...")
   sgrast <- Cache(
     cacheableGdalTranslateVRT,
@@ -515,31 +724,51 @@ getAndPatchCANSISSoilMap <- function(
   sgrast <- Cache(
     writeSoilGridsFloatInput,
     from = sgrast,
-    filename = file.path(destinationPath,
-      paste0("SoilGrids_", SGMapName, "_0-5cm_mean_native_float32.tif")),
+    filename = file.path(
+      destinationPath,
+      paste0("SoilGrids_", SGMapName, "_0-5cm_mean_native_float32.tif")
+    ),
     cachePath = cachePath,
     userTags = c(userTags, paste0("SoilGrids_", SGMapName, "_native_float32"))
   )
 
-  message("------------------------------------------------------------------------------")   
-  message("Cropping/reprojecting/resampling and masking SoilGrids ", SGMapName, "...") 
+  message(
+    "------------------------------------------------------------------------------"
+  )
+  message(
+    "Cropping/reprojecting/resampling and masking SoilGrids ",
+    SGMapName,
+    "..."
+  )
   patchRast <- Cache(
     postProcess,
     sgrast,
     cropTo = plotAndPixelGroupArea,
     projectTo = plotAndPixelGroupAreaRast,
     maskTo = plotAndPixelGroupArea,
-    writeTo = file.path(destinationPath, paste0("SoilGrids_", SGMapName, "_0-5cm_mean_postProcessed_float32.tif")),
+    writeTo = file.path(
+      destinationPath,
+      paste0("SoilGrids_", SGMapName, "_0-5cm_mean_postProcessed_float32.tif")
+    ),
     method = "bilinear",
     datatype = "FLT4S",
     NAflag = -9999,
     cachePath = cachePath,
-    userTags = c(userTags, paste0('SoilGrids_0-5cm_mean_', SGMapName, "_postProcessed.tif")),
+    userTags = c(
+      userTags,
+      paste0('SoilGrids_0-5cm_mean_', SGMapName, "_postProcessed.tif")
+    ),
     overwrite = FALSE
   )
-  
-  message("------------------------------------------------------------------------------")   
-  message("Patching CANSIS soil ", mapName, " raster NAs with SoilGrids values...")
+
+  message(
+    "------------------------------------------------------------------------------"
+  )
+  message(
+    "Patching CANSIS soil ",
+    mapName,
+    " raster NAs with SoilGrids values..."
+  )
   # The final result is not cached. It is the responsability of the caller to cache the result.
   rast <- cover(
     rast,
@@ -552,21 +781,39 @@ getAndPatchCANSISSoilMap <- function(
 ##############################################################################
 # Fit the drainage model with plot data points
 ##############################################################################
-extractDrainagePredictors <- function(plotPoints, covariateMapList, pixelDist = 0) {
+extractDrainagePredictors <- function(
+  plotPoints,
+  covariateMapList,
+  pixelDist = 0
+) {
   predictorNames <- names(covariateMapList)
-  if (is.null(predictorNames) || anyNA(predictorNames) ||
-      any(!nzchar(predictorNames)) || anyDuplicated(predictorNames))
+  if (
+    is.null(predictorNames) ||
+      anyNA(predictorNames) ||
+      any(!nzchar(predictorNames)) ||
+      anyDuplicated(predictorNames)
+  ) {
     stop("Covariate maps must have unique, nonempty predictor names.")
+  }
   for (predictor in predictorNames) {
     raster <- covariateMapList[[predictor]]
-    if (is.null(raster) || terra::nlyr(raster) != 1L)
+    if (is.null(raster) || terra::nlyr(raster) != 1L) {
       stop("Expected one raster layer for predictor: ", predictor)
+    }
     # File-backed layer names are not part of the model's predictor schema.
     names(raster) <- predictor
-    extracted <- terra::extract(raster, plotPoints, method = "bilinear",
-      search_radius = pixelDist * mean(terra::res(raster)), ID = FALSE)
-    if (!predictor %in% names(extracted) || nrow(extracted) != nrow(plotPoints))
+    extracted <- terra::extract(
+      raster,
+      plotPoints,
+      method = "bilinear",
+      search_radius = pixelDist * mean(terra::res(raster)),
+      ID = FALSE
+    )
+    if (
+      !predictor %in% names(extracted) || nrow(extracted) != nrow(plotPoints)
+    ) {
       stop("Unexpected extraction result for predictor: ", predictor)
+    }
     # Keep only the measurement, not optional distance/cell diagnostic columns.
     plotPoints[[predictor]] <- extracted[[predictor]]
   }
@@ -577,51 +824,99 @@ fit_WB_VegBasedDrainageModel <- function(
   plotPoints,
   covariateMapList,
   pixelDist = 0
-){
+) {
   nbPlotPoints <- nrow(plotPoints)
-  message("Fitting a model using the plot points provided in the data folder (n=", nbPlotPoints, "), soil (clay, silt, ")
-  message("sand and bulked density), aspect, downslope distance to water, ecoprovince and TWI maps...")
-  message("------------------------------------------------------------------------------")   
-  plotPoints <- extractDrainagePredictors(plotPoints, covariateMapList, pixelDist)
-  message("------------------------------------------------------------------------------")   
+  message(
+    "Fitting a model using the plot points provided in the data folder (n=",
+    nbPlotPoints,
+    "), soil (clay, silt, "
+  )
+  message(
+    "sand and bulked density), aspect, downslope distance to water, ecoprovince and TWI maps..."
+  )
+  message(
+    "------------------------------------------------------------------------------"
+  )
+  plotPoints <- extractDrainagePredictors(
+    plotPoints,
+    covariateMapList,
+    pixelDist
+  )
+  message(
+    "------------------------------------------------------------------------------"
+  )
 
   # Keep rows where specified columns are not NA
   modelData <- as.data.frame(plotPoints)
   varToKeep <- names(covariateMapList)
-  if ("drainage" %in% names(plotPoints)){
+  if ("drainage" %in% names(plotPoints)) {
     varToKeep <- c(varToKeep, "drainage")
   }
   keeps <- complete.cases(modelData[, varToKeep])
   modelData <- modelData[keeps, ]
-  
-  if (nrow(modelData) < nbPlotPoints){
-    message("------------------------------------------------------------------------------")   
-    message("WARNING: Removed ", nbPlotPoints - nrow(modelData), " plot points where ")
+
+  if (nrow(modelData) < nbPlotPoints) {
+    message(
+      "------------------------------------------------------------------------------"
+    )
+    message(
+      "WARNING: Removed ",
+      nbPlotPoints - nrow(modelData),
+      " plot points where "
+    )
     message("covariates could not be extracted. n went from ", nbPlotPoints)
-    message(" to ", nrow(modelData), ". To fix this, make sure plot points fall ")
-    message("into soil and sim$WB_HartJohnstoneForestClassesMap combined extents ")
-    message("and into pixels having values (not NA) or increase the value of the ")
+    message(
+      " to ",
+      nrow(modelData),
+      ". To fix this, make sure plot points fall "
+    )
+    message(
+      "into soil and sim$WB_HartJohnstoneForestClassesMap combined extents "
+    )
+    message(
+      "and into pixels having values (not NA) or increase the value of the "
+    )
     message("\"searchDistInPixelNb\" parameter...")
-    message("Point removed (", paste(as.character(modelData[!keeps, "plot"]), collapse = ", "), 
-            ") were saved to a shapefile in the output folder (plotPointsEliminated.shp)")
-    message("------------------------------------------------------------------------------")   
-    writeVector(plotPoints[!keeps, ], file.path(getPaths()$output, "plotPointsRemoved.shp"), overwrite = TRUE)
+    message(
+      "Point removed (",
+      paste(as.character(modelData[!keeps, "plot"]), collapse = ", "),
+      ") were saved to a shapefile in the output folder (plotPointsEliminated.shp)"
+    )
+    message(
+      "------------------------------------------------------------------------------"
+    )
+    writeVector(
+      plotPoints[!keeps, ],
+      file.path(getPaths()$output, "plotPointsRemoved.shp"),
+      overwrite = TRUE
+    )
   }
-  
+
   # Remove the "X" and the "plot" columns
   modelData <- modelData[, !(names(modelData) %in% c("X", "plot"))]
-  
+
   # Convert the standtype from factor to numeric so the model recognize the standtype raster values
   #modelData$standtype <- as.integer(modelData$standtype)
-  
+
   # Split the plot data into training and test data
   set.seed(1990)
-  inTraining <- caret::createDataPartition(modelData$drainage, p = 0.7, list = FALSE)
+  inTraining <- caret::createDataPartition(
+    modelData$drainage,
+    p = 0.7,
+    list = FALSE
+  )
   trainSet <- modelData[inTraining, ]
   testSet <- modelData[-inTraining, ]
-  message("Plot points (n=", nrow(modelData), ") were split between training (n=", 
-          nrow(trainSet), ") and test (n=", nrow(testSet), ")...")
-  
+  message(
+    "Plot points (n=",
+    nrow(modelData),
+    ") were split between training (n=",
+    nrow(trainSet),
+    ") and test (n=",
+    nrow(testSet),
+    ")..."
+  )
+
   # Parametrize the training algorithm
   set.seed(1990)
   fitControl <- caret::trainControl(
@@ -638,23 +933,26 @@ fit_WB_VegBasedDrainageModel <- function(
     train,
     drainage ~ .,
     data = trainSet,
-    method = "rf", # "rf" = random forest or "xgbTree" = boosted regression trees, 
-                    # See topepo.github.io/caret for more model tags that can be used here
+    method = "rf", # "rf" = random forest or "xgbTree" = boosted regression trees,
+    # See topepo.github.io/caret for more model tags that can be used here
     trControl = fitControl,
     tuneLength = 10,
     verbose = FALSE,
     userTags = "drainageModel",
     overwrite = TRUE
   )
-  
+
   message("Fitting the drainage model. Done...")
   print(drainageModel)
 
-  message("------------------------------------------------------------------------------")   
+  message(
+    "------------------------------------------------------------------------------"
+  )
   print(confusionMatrix(predict(drainageModel, testSet), testSet$drainage))
 
-  message("------------------------------------------------------------------------------")   
+  message(
+    "------------------------------------------------------------------------------"
+  )
   print(varImp(drainageModel))
   return(drainageModel)
 }
-
