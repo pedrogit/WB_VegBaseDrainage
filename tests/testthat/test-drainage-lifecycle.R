@@ -262,8 +262,12 @@ testthat::test_that("missing maps and incompatible geometry fail before predicti
   )
 })
 
-testthat::test_that("prediction uses canonical schema despite incoming layer names", {
+testthat::test_that("single-process prediction preserves canonical schema and missing cells", {
   testthat::skip_if_not_installed("randomForest")
+  testthat::local_mocked_bindings(
+    makeCluster = function(...) stop("Prediction must not start workers."),
+    .package = "parallel"
+  )
   e <- drainageTestEnv()
   labels <- c("deci", "mixed", "conimix", "jackpine", "larch", "spruce")
   train <- data.frame(
@@ -298,8 +302,79 @@ testthat::test_that("prediction uses canonical schema despite incoming layer nam
     )
     out <- do.call(e$computeDrainageMap, args)
     testthat::expect_equal(as.vector(terra::values(out)), c(1, 2, 2, NA))
+    testthat::expect_identical(names(out), "drainage")
+    testthat::expect_equal(
+      levels(out)[[1]]$class,
+      c("poorly.drained", "well.drained")
+    )
     testthat::expect_identical(names(sim$TWIMap), "incoming_TWIMap")
   }
+})
+
+testthat::test_that("prediction worker counts are validated", {
+  e <- drainageTestEnv()
+  testthat::expect_identical(e$validatePredictionWorkers(1), 1L)
+  testthat::expect_identical(e$validatePredictionWorkers(2L), 2L)
+  for (bad in list(
+    NULL,
+    numeric(),
+    c(1, 2),
+    NA,
+    NaN,
+    Inf,
+    0,
+    -1,
+    1.5,
+    TRUE,
+    "2"
+  )) {
+    testthat::expect_error(e$validatePredictionWorkers(bad), "positive integer")
+  }
+})
+
+testthat::test_that("configured parallel prediction matches untied serial predictions", {
+  testthat::skip_if_not_installed("randomForest")
+  testthat::skip_if_not_installed("caret")
+  e <- drainageTestEnv()
+  sim <- drainageTestInputs(e)
+  train <- data.frame(
+    twi = rep(1:2, each = 10),
+    drainage = factor(rep(c("poorly.drained", "well.drained"), each = 10))
+  )
+  # Use a numeric predictor shared by the test rasters, avoiding random vote ties.
+  model <- randomForest::randomForest(
+    drainage ~ twi,
+    train,
+    ntree = 1,
+    replace = FALSE,
+    sampsize = nrow(train)
+  )
+  args <- c(
+    list(
+      WB_VegBasedDrainageModel = model,
+      HJForestClassesMap = sim$WB_HartJohnstoneForestClassesMap
+    ),
+    sim[unname(e$drainagePredictorMaps())]
+  )
+  serial <- do.call(e$computeDrainageMap, args)
+  parallel <- do.call(
+    e$computeDrainageMap,
+    c(args, list(predictionWorkers = 2L))
+  )
+  testthat::expect_equal(terra::values(parallel), terra::values(serial))
+  testthat::expect_equal(levels(parallel), levels(serial))
+})
+
+testthat::test_that("prediction event forwards its configured worker count", {
+  e <- drainageTestEnv()
+  e$P <- function(sim) list(predictionWorkers = 3)
+  e$ncell <- terra::ncell
+  e$computeDrainageMap <- function(..., predictionWorkers) {
+    testthat::expect_identical(predictionWorkers, 3)
+    "predicted"
+  }
+  out <- e$reComputeDrainageMap(drainageTestInputs(e))
+  testthat::expect_identical(out$WB_VegBasedDrainageMap, "predicted")
 })
 
 testthat::test_that("recurrence is anchored, bounded and retains priority 8.6", {

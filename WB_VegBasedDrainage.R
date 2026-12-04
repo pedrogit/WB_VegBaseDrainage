@@ -17,6 +17,8 @@ defineModule(sim, list(
                   "caret", "randomForest", "pROC", "curl", "rnaturalearth"),
   loadOrder = list(after = c("WB_HartJohnstoneForestClasses")),
   parameters = rbind(
+    defineParameter("predictionWorkers", "numeric", 1, 1, NA,
+                    "Positive integer worker count for drainage prediction; 1 uses the main R process."),
     defineParameter("WB_VegBasedDrainageTimeStep", "numeric", NA_real_, NA, NA,
                     "Simulation time at which the drainage map is regenerated."),
     defineParameter("searchDistInPixelNb", "numeric", 1, NA, NA,
@@ -189,7 +191,8 @@ reComputeDrainageMap <- function(sim) {
     WB_VBD_SandMap = sim$WB_VBD_SandMap,
     WB_VBD_SiltMap = sim$WB_VBD_SiltMap,
     WB_VBD_BDMap = sim$WB_VBD_BDMap,
-    EcoProvincesMap = sim$EcoProvincesMap
+    EcoProvincesMap = sim$EcoProvincesMap,
+    predictionWorkers = P(sim)$predictionWorkers
   )
   
   return(invisible(sim))

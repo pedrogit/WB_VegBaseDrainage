@@ -8,8 +8,10 @@ computeDrainageMap <- function(
   WB_VBD_SandMap,
   WB_VBD_SiltMap,
   WB_VBD_BDMap,
-  EcoProvincesMap
+  EcoProvincesMap,
+  predictionWorkers = 1L
 ) {
+  predictionWorkers <- validatePredictionWorkers(predictionWorkers)
   if (is.null(WB_VegBasedDrainageModel)) {
     stop("Drainage prediction requires a fitted WB_VegBasedDrainageModel.")
   }
@@ -36,12 +38,17 @@ computeDrainageMap <- function(
   predictors <- do.call(c, unname(maps))
   # Model columns must not depend on the names carried by incoming rasters.
   names(predictors) <- names(maps)
-  workers <- parallel::makeCluster(4L)
-  on.exit(parallel::stopCluster(workers), add = TRUE)
-  # Prediction workers need the same project packages as the main R session.
-  parallel::clusterCall(workers, function(paths) .libPaths(paths), .libPaths())
-
-  # Recompute the drainage map
+  workers <- 1L
+  if (predictionWorkers > 1L) {
+    workers <- parallel::makeCluster(predictionWorkers)
+    on.exit(parallel::stopCluster(workers), add = TRUE)
+    # Workers must use the same project library as the main process.
+    parallel::clusterCall(
+      workers,
+      function(paths) .libPaths(paths),
+      .libPaths()
+    )
+  }
   WB_VegBasedDrainageMap <- terra::predict(
     predictors,
     WB_VegBasedDrainageModel,
@@ -60,6 +67,20 @@ computeDrainageMap <- function(
   # Assign it a name
   names(WB_VegBasedDrainageMap) <- "drainage"
   return(WB_VegBasedDrainageMap)
+}
+
+validatePredictionWorkers <- function(x) {
+  if (
+    !is.numeric(x) ||
+      length(x) != 1L ||
+      !is.finite(x) ||
+      x < 1 ||
+      x != floor(x) ||
+      x > .Machine$integer.max
+  ) {
+    stop("predictionWorkers must be a single finite positive integer.")
+  }
+  as.integer(x)
 }
 
 validateDrainageRaster <- function(x, name) {

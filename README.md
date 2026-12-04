@@ -55,6 +55,7 @@ Racine, P., Caseiro Guilhem, A., Cumming, S.G. (2026) *WB_VegBasedDrainage: A Sp
 | --- | --- | --- | --- |
 | WB_VegBasedDrainageTimeStep | numeric | `NA_real_` | Return interval in years. `NA` follows the core or classifier interval, or 10 if neither is available. An explicit finite positive interval must match the coupled interval. |
 | searchDistInPixelNb | numeric | 1 | Search distance for non-NA values during plot extraction, in pixels (multiplied by mean raster resolution). |
+| predictionWorkers | numeric | 1 | Positive integer worker count for prediction. 1 uses the main R process; larger values start and stop a worker cluster per prediction event. Extra workers may be slower because of startup and data transfer overhead. |
 | MRDEMPurge | numeric | 7 | `prepInputs` purge option for MRDEM; the default forces a fresh approximately 80 GB download on every run. Use 0 to reuse a verified local copy in the cache. |
 | MRDEMLocalOnly | logical | `FALSE` | When MRDEM preparation is needed, process only `cachePath/mrdem-30-dtm.tif` and bypass remote DEM access. Initialization stops if this file is missing. |
 
@@ -84,7 +85,7 @@ The class column reflects the module metadata. Runtime raster validation require
 
 Although metadata declares `plotPoints` as a `data.table`, the training path buffers it with `terra` and expects spatial points. The default CSV is converted to a projected `SpatVector` using its `Longitude` and `Latitude` columns; a supplied plain table is not automatically converted. Provide compatible spatial points with a `drainage` attribute and, optionally, drainage-independent `standtype`. If `standtype` is absent, it is extracted from the forest map, with fitting deferred until that map exists if necessary. Extra point attributes can become predictors because fitting uses `drainage ~ .` (only `X` and `plot` are removed); supply only appropriate model attributes.
 
-If a model is supplied, fitting, default plot loading, and the 100 km plot-buffer coverage are skipped; plots are not required. Predictor preparation and a forest map at prediction are still required. Otherwise the default plot data are loaded if no plots are supplied, and fitting uses a random forest with a 70/30 training/test split. Prediction uses four workers.
+If a model is supplied, fitting, default plot loading, and the 100 km plot-buffer coverage are skipped; plots are not required. Predictor preparation and a forest map at prediction are still required. Otherwise the default plot data are loaded if no plots are supplied, and fitting uses a random forest with a 70/30 training/test split. Prediction defaults to the main R process; set `params$WB_VegBasedDrainage$predictionWorkers` to a larger positive integer to enable parallel prediction. This setting does not control model training. Random-forest vote ties retain the model's existing random tie-breaking behaviour and can differ between worker counts.
 
 #### Covariate sources
 
