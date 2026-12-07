@@ -9,7 +9,11 @@ drainageTestEnv <- function() {
   e$currentModule <- function(sim) "WB_VegBasedDrainage"
   e$suppliedElsewhere <- function(nm, sim) !is.null(sim[[nm]])
   e$P <- function(sim) {
-    list(searchDistInPixelNb = 1, WB_VegBasedDrainageTimeStep = NA_real_)
+    list(
+      searchDistInPixelNb = 1,
+      WB_VegBasedDrainageTimeStep = NA_real_,
+      MRDEMMode = "reuse"
+    )
   }
   # Main input preparation also uses these unqualified terra functions.
   for (nm in c("ext", "crs", "vect")) {

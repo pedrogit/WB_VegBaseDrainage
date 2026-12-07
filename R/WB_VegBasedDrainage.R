@@ -1,3 +1,179 @@
+#' Resolve the DEM source and verification policy
+#'
+#' @param mode Single non-missing string: `"refresh"`, `"reuse"` (default),
+#'   `"localOnly"`, `"localVerify"`, or `"localTrusted"`.
+#' @return List with logical `localOnly`, `registered`, and `reverify` flags,
+#'   and numeric `purge` (7 for refresh, otherwise 0).
+#' @details Stops for invalid modes; does not access files or the network.
+resolveMRDEMMode <- function(mode = "reuse") {
+  # Reject unknown modes before building the preparation policy.
+  modes <- c("refresh", "reuse", "localOnly", "localVerify", "localTrusted")
+  if (
+    !is.character(mode) || length(mode) != 1L || is.na(mode) || !mode %in% modes
+  ) {
+    stop("MRDEMMode must be one of: ", paste(modes, collapse = ", "), ".")
+  }
+  # Translate the selected mode into source, verification, and purge settings.
+  list(
+    localOnly = mode %in% c("localOnly", "localVerify", "localTrusted"),
+    registered = mode %in% c("localVerify", "localTrusted"),
+    reverify = identical(mode, "localVerify"),
+    purge = if (identical(mode, "refresh")) 7 else 0
+  )
+}
+
+#' Read local DEM metadata used for checksum reuse
+#'
+#' @param path Character path to one existing regular DEM file.
+#' @return List with normalized `path`, `size` in bytes, and numeric `mtime`
+#'   and `ctime` timestamps in seconds since the Unix epoch.
+#' @details Reads filesystem metadata; stops for a missing file or directory.
+#'   Matching metadata does not prove that contents are unchanged.
+localDEMFileState <- function(path) {
+  # Require a file before recording the metadata used for checksum reuse.
+  info <- file.info(path)
+  if (nrow(info) != 1L || is.na(info$size) || info$isdir) {
+    stop("Local DEM must be an existing regular file: ", path)
+  }
+  list(
+    path = normalizePath(path, winslash = "/", mustWork = TRUE),
+    size = info$size,
+    mtime = as.numeric(info$mtime),
+    ctime = as.numeric(info$ctime)
+  )
+}
+
+#' Register or verify a local DEM SHA-256 checksum
+#'
+#' @param path Character path to one existing regular DEM file.
+#' @param reverify Logical flag, default FALSE; TRUE forces a full file read
+#'   even when metadata matches the existing registration.
+#' @return List with `algorithm` (`"sha256"`) and hexadecimal `checksum`.
+#' @details Reads/writes `<path>.sha256.rds` under an exclusive directory lock.
+#'   Full verification reads the entire file and emits a message. Stops on an
+#'   existing lock, invalid registration, checksum mismatch, detected concurrent
+#'   change, or publication failure. A mismatch does not replace the record.
+#'   Publication stages a new record and temporarily backs up the old one,
+#'   attempting restoration on failure. The staged file and lock are cleaned
+#'   on exit; a backup can remain after a publication failure. Metadata reuse
+#'   requires an unchanged source through all hard links
+#'   and a protected registration. Metadata-preserving changes can go undetected
+#'   unless reverified. Do not replace the source during use.
+fingerprintLocalDEM <- function(path, reverify = FALSE) {
+  # Lock the registration so two processes cannot update it together.
+  manifest <- paste0(path, ".sha256.rds")
+  lock <- paste0(manifest, ".lock")
+  if (!dir.create(lock, showWarnings = FALSE)) {
+    stop("DEM fingerprint registration is locked: ", lock)
+  }
+  on.exit(unlink(lock, recursive = TRUE), add = TRUE)
+  state <- localDEMFileState(path)
+  existing <- NULL
+  # Read and validate any registration before trusting its contents.
+  if (file.exists(manifest)) {
+    existing <- tryCatch(readRDS(manifest), error = function(e) {
+      stop(
+        "Unreadable DEM fingerprint manifest; preserve it and investigate: ",
+        manifest
+      )
+    })
+    valid <- is.list(existing) &&
+      identical(existing$schema, 1L) &&
+      identical(existing$algorithm, "sha256") &&
+      is.character(existing$checksum) &&
+      length(existing$checksum) == 1L &&
+      !is.na(existing$checksum) &&
+      grepl("^[0-9a-f]{64}$", existing$checksum) &&
+      is.list(existing$state)
+    if (!valid) stop("Invalid DEM fingerprint manifest: ", manifest)
+  }
+  # Skip the full read only when metadata matches and verification is optional.
+  if (!is.null(existing) && identical(existing$state, state) && !reverify) {
+    return(list(algorithm = "sha256", checksum = existing$checksum))
+  }
+  # Read the full source and reject changes without replacing the old record.
+  message("Verifying full local DEM SHA-256 checksum: ", path)
+  checksum <- digest::digest(file = path, algo = "sha256", serialize = FALSE)
+  if (!identical(state, localDEMFileState(path))) {
+    stop("Local DEM changed during fingerprint verification.")
+  }
+  if (!is.null(existing) && !identical(existing$checksum, checksum)) {
+    stop(
+      "Registered immutable DEM content changed. Preserve the manifest and register the replacement at a new path."
+    )
+  }
+  # Record the verified contents and the metadata observed before the read.
+  record <- list(
+    schema = 1L,
+    algorithm = "sha256",
+    checksum = checksum,
+    state = state,
+    verifiedAt = Sys.time()
+  )
+  # A separate file and exclusive lock prevent readers from seeing a partial manifest.
+  staged <- paste0(manifest, ".new-", Sys.getpid())
+  on.exit(unlink(staged), add = TRUE)
+  saveRDS(record, staged)
+  # Keep the old record available until the new record is in place.
+  if (file.exists(manifest)) {
+    backup <- paste0(manifest, ".previous")
+    if (file.exists(backup) || !file.rename(manifest, backup)) {
+      stop("Cannot preserve previous DEM manifest: ", manifest)
+    }
+    if (!file.rename(staged, manifest)) {
+      file.rename(backup, manifest)
+      stop("Cannot publish DEM manifest: ", manifest)
+    }
+    unlink(backup)
+  } else if (!file.rename(staged, manifest)) {
+    stop("Cannot publish DEM manifest: ", manifest)
+  }
+  list(algorithm = "sha256", checksum = checksum)
+}
+
+#' Describe software dependencies for cached DEM preparation
+#'
+#' @return List with schema, terra/reproducible versions, GDAL information,
+#'   and a SHA-256 checksum of the postProcessTo function body.
+#' @details Queries installed dependencies; missing dependencies cause an error.
+localDEMProcessingVersion <- function() {
+  # Include software and processing code changes in the preparation cache key.
+  list(
+    schema = 1L,
+    terra = as.character(utils::packageVersion("terra")),
+    reproducible = as.character(utils::packageVersion("reproducible")),
+    gdal = terra::gdal(),
+    processor = digest::digest(
+      body(reproducible::postProcessTo),
+      algo = "sha256"
+    )
+  )
+}
+
+#' Prepare a DEM with explicit cache dependencies
+#'
+#' @param sourcePathRaw Raw vector encoding one DEM path with `charToRaw()`.
+#' @param sourceFingerprint Checksum list from `fingerprintLocalDEM()`, used
+#'   as a cache dependency rather than inspected by this function.
+#' @param processingVersion List from `localDEMProcessingVersion()`, used as
+#'   a cache dependency rather than inspected by this function.
+#' @param ... Spatial targets and other arguments for
+#'   `reproducible::postProcessTo()`, including optional output settings.
+#' @return Result of `reproducible::postProcessTo()`, normally a SpatRaster.
+#' @details Opens the local raster and may write processed files. Raw path bytes
+#'   avoid automatic source hashing by Cache. Callers must provide valid cache
+#'   dependencies and keep the source unchanged. This wrapper neither verifies
+#'   the checksum nor caches the result itself.
+processFingerprintedDEM <- function(
+  sourcePathRaw,
+  sourceFingerprint,
+  processingVersion,
+  ...
+) {
+  # Raw path bytes avoid automatic file hashing by Cache; checksum is explicit.
+  reproducible::postProcessTo(from = terra::rast(rawToChar(sourcePathRaw)), ...)
+}
+
 computeDrainageMap <- function(
   WB_VegBasedDrainageModel,
   HJForestClassesMap,

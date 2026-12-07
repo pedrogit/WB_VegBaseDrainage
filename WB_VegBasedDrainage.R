@@ -14,21 +14,17 @@ defineModule(sim, list(
   # documentation = list("NEWS.md", "README.md", "WB_VegBasedDrainage.Rmd"),
   # Provincial soils use curl downloads and Natural Earth province boundaries.
   reqdPkgs = list("data.table", "terra", "reproducible", "LandR", "whitebox",
-                  "caret", "randomForest", "pROC", "curl", "rnaturalearth"),
+                  "caret", "randomForest", "pROC", "curl", "rnaturalearth", "digest"),
   loadOrder = list(after = c("WB_HartJohnstoneForestClasses")),
   parameters = rbind(
+    defineParameter("MRDEMMode", "character", "reuse", NA, NA,
+                    "DEM source and verification policy: refresh, reuse, localOnly, localVerify or localTrusted."),
     defineParameter("predictionWorkers", "numeric", 1, 1, NA,
                     "Positive integer worker count for drainage prediction; 1 uses the main R process."),
     defineParameter("WB_VegBasedDrainageTimeStep", "numeric", NA_real_, NA, NA,
                     "Simulation time at which the drainage map is regenerated."),
     defineParameter("searchDistInPixelNb", "numeric", 1, NA, NA,
-                    "Distance, in number of pixel, to search for \"with value\" covariate values when plot points fall into NA pixels."),
-    defineParameter("MRDEMPurge", "numeric", 7, NA, NA,
-                    paste("prepInputs purge option for the MRDEM download. The default (7) forces a fresh",
-                          "download of the 80 GB file on every run. Use 0 to reuse a verified local copy",
-                          "already present in the cache path.")),
-    defineParameter("MRDEMLocalOnly", "logical", FALSE, NA, NA,
-                    "Process only cachePath/mrdem-30-dtm.tif; never read or download the remote DEM.")
+                    "Distance, in number of pixel, to search for \"with value\" covariate values when plot points fall into NA pixels.")
   ),
   inputObjects = rbind(
     expectsInput(objectName = "WB_HartJohnstoneForestClassesMap",
@@ -199,6 +195,7 @@ reComputeDrainageMap <- function(sim) {
 }
 
 .inputObjects <- function(sim) {
+  demPolicy <- resolveMRDEMMode(P(sim)$MRDEMMode)
   userTags <- c(currentModule(sim), "function:.inputObjects") 
   ##############################################################################
   # A loaded classifier is a provider even before its first classification event.
@@ -311,12 +308,31 @@ reComputeDrainageMap <- function(sim) {
     #   userTags = c(userTags, "MRDEMMap")
     # )
       
-    if (isTRUE(P(sim)$MRDEMLocalOnly)) {
+    if (demPolicy$localOnly) {
       # Bypass remote preparation entirely when only the verified local DEM is allowed.
       localDem <- file.path(getPaths()$cachePath, "mrdem-30-dtm.tif")
       if (!file.exists(localDem)) stop("Local-only MRDEM file is missing: ", localDem)
       message("Processing MRDEM exclusively from local file: ", localDem)
-      sim$MRDEMMap <- Cache(
+      if (demPolicy$registered) {
+        sourceFingerprint <- fingerprintLocalDEM(localDem,
+          reverify = demPolicy$reverify)
+        sim$MRDEMMap <- Cache(
+          processFingerprintedDEM,
+          sourcePathRaw = charToRaw(normalizePath(localDem, winslash = "/", mustWork = TRUE)),
+          sourceFingerprint = sourceFingerprint,
+          processingVersion = localDEMProcessingVersion(),
+          cropTo = plotAndPixelGroupArea,
+          projectTo = plotAndPixelGroupAreaRast,
+          align_only = TRUE,
+          maskTo = plotAndPixelGroupArea,
+          method = "bilinear",
+          writeTo = plotAndPixelGroupAreaDemPath,
+          overwrite = TRUE,
+          cachePath = getPaths()$cachePath,
+          userTags = c(userTags, "MRDEMMap", "local-only", "immutable-source")
+        )
+      } else {
+        sim$MRDEMMap <- Cache(
         reproducible::postProcessTo,
         from = terra::rast(localDem),
         cropTo = plotAndPixelGroupArea,
@@ -329,6 +345,7 @@ reComputeDrainageMap <- function(sim) {
         cachePath = getPaths()$cachePath,
         userTags = c(userTags, "MRDEMMap", "local-only")
       )
+      }
     } else {
       sim$MRDEMMap <- Cache(
         prepInputs,
@@ -343,7 +360,7 @@ reComputeDrainageMap <- function(sim) {
         method = "bilinear",
         writeTo = plotAndPixelGroupAreaDemPath,
         userTags = c(userTags, "MRDEMMap"),
-        purge = P(sim)$MRDEMPurge,
+        purge = demPolicy$purge,
         verbose = 3,
         overwrite = TRUE
       )
