@@ -174,6 +174,30 @@ processFingerprintedDEM <- function(
   reproducible::postProcessTo(from = terra::rast(rawToChar(sourcePathRaw)), ...)
 }
 
+#' Predict drainage classes on the current forest grid
+#'
+#' @param WB_VegBasedDrainageModel Non-NULL model accepted by `terra::predict()`,
+#'   normally a fitted caret random-forest classifier.
+#' @param HJForestClassesMap Single-layer SpatRaster with forest codes 1--7 or NA.
+#' @param TWIMap Single-layer topographic wetness index SpatRaster.
+#' @param DownslopeDistMap Single-layer downslope-distance SpatRaster in the
+#'   units used for model training.
+#' @param AspectMap Single-layer aspect SpatRaster in the training convention.
+#' @param WB_VBD_ClayMap Single-layer clay SpatRaster in the training units.
+#' @param WB_VBD_SandMap Single-layer sand SpatRaster in the training units.
+#' @param WB_VBD_SiltMap Single-layer silt SpatRaster in the training units.
+#' @param WB_VBD_BDMap Single-layer bulk-density SpatRaster in the training units.
+#' @param EcoProvincesMap Single-layer ecoprovince SpatRaster with training codes.
+#' @param predictionWorkers Finite positive integer process count, default 1.
+#' @return Factor SpatRaster named `drainage`: 1 = poorly.drained,
+#'   2 = well.drained, and NA where predictors are missing.
+#' @details Stops for a missing model, invalid forest codes, invalid worker count,
+#'   or mismatched raster geometry. All predictor grids must match the forest
+#'   grid. Forest class 7 is locally collapsed to 6 without changing the input.
+#'   Multiple workers start a temporary cluster using the current library paths
+#'   and caret/randomForest; the cluster is stopped on exit. Raster operations
+#'   may use temporary files. Random-forest vote ties may consume random numbers;
+#'   deterministic tie handling is not enforced.
 computeDrainageMap <- function(
   WB_VegBasedDrainageModel,
   HJForestClassesMap,
@@ -187,10 +211,12 @@ computeDrainageMap <- function(
   EcoProvincesMap,
   predictionWorkers = 1L
 ) {
+  # Check the model and worker count before preparing predictor layers.
   predictionWorkers <- validatePredictionWorkers(predictionWorkers)
   if (is.null(WB_VegBasedDrainageModel)) {
     stop("Drainage prediction requires a fitted WB_VegBasedDrainageModel.")
   }
+  # Remove drainage labels from forest classes and collect the predictors.
   newForestClassesMap <- canonicalDrainageForest(HJForestClassesMap)
   maps <- list(
     standtype = newForestClassesMap,
@@ -203,6 +229,7 @@ computeDrainageMap <- function(
     bd = WB_VBD_BDMap,
     ecoprov = EcoProvincesMap
   )
+  # Require matching grids so each cell describes the same location.
   for (nm in names(maps)) {
     validateDrainageRaster(maps[[nm]], nm)
     if (
@@ -214,6 +241,7 @@ computeDrainageMap <- function(
   predictors <- do.call(c, unname(maps))
   # Model columns must not depend on the names carried by incoming rasters.
   names(predictors) <- names(maps)
+  # Use the main process unless extra workers were explicitly requested.
   workers <- 1L
   if (predictionWorkers > 1L) {
     workers <- parallel::makeCluster(predictionWorkers)
@@ -225,6 +253,7 @@ computeDrainageMap <- function(
       .libPaths()
     )
   }
+  # Predict only where every required predictor is available.
   WB_VegBasedDrainageMap <- terra::predict(
     predictors,
     WB_VegBasedDrainageModel,
@@ -233,19 +262,25 @@ computeDrainageMap <- function(
     cpkgs = c("caret", "randomForest")
   )
 
-  # Convert to factor and add proper labels
+  # Label the two drainage classes for downstream modules.
   WB_VegBasedDrainageMap <- terra::as.factor(WB_VegBasedDrainageMap)
   levels(WB_VegBasedDrainageMap) <- data.frame(
     value = c(1, 2),
     class = c("poorly.drained", "well.drained")
   )
 
-  # Assign it a name
+  # Use the output layer name expected by the coupled simulation.
   names(WB_VegBasedDrainageMap) <- "drainage"
   return(WB_VegBasedDrainageMap)
 }
 
+#' Validate a prediction worker count
+#'
+#' @param x Numeric scalar integer from 1 through `.Machine$integer.max`;
+#'   missing and non-finite values are invalid.
+#' @return Integer worker count. Stops if validation fails.
 validatePredictionWorkers <- function(x) {
+  # Accept only counts that can safely be converted to an R integer.
   if (
     !is.numeric(x) ||
       length(x) != 1L ||
@@ -259,14 +294,30 @@ validatePredictionWorkers <- function(x) {
   as.integer(x)
 }
 
+#' Require a single-layer drainage predictor raster
+#'
+#' @param x Object expected to be a single-layer SpatRaster.
+#' @param name Character label used in the validation error.
+#' @return `x`, invisibly; stops for other classes or layer counts.
+#' @details Does not check geometry, cell values, or missingness.
 validateDrainageRaster <- function(x, name) {
+  # Reject objects that cannot provide exactly one predictor layer.
   if (!inherits(x, "SpatRaster") || terra::nlyr(x) != 1L) {
     stop("Drainage requires one SpatRaster layer for ", name, ".")
   }
   invisible(x)
 }
 
+#' Remove drainage information from forest classes
+#'
+#' @param x Single-layer SpatRaster with only forest codes 1--7 or NA.
+#' @return Factor SpatRaster named `standtype`, with class 7 collapsed to 6
+#'   and levels deci, mixed, conimix, jackpine, larch, and spruce for codes 1--6.
+#'   Missing cells remain NA; the input raster is not changed.
+#' @details Reads all values for validation and stops on unsupported codes.
+#'   Raster arithmetic may use temporary files.
 canonicalDrainageForest <- function(x) {
+  # Check the layer and class codes before removing drainage information.
   validateDrainageRaster(x, "WB_HartJohnstoneForestClassesMap")
   # Arithmetic makes a local numeric raster, without modifying caller categories.
   out <- x * 1
@@ -276,6 +327,7 @@ canonicalDrainageForest <- function(x) {
   }
   # Drainage-qualified spruce would feed the answer back into the predictors.
   out[out == 7L] <- 6L
+  # Restore the drainage-independent category labels used by the model.
   out <- terra::as.factor(out)
   levels(out) <- data.frame(
     value = 1:6,
@@ -285,18 +337,39 @@ canonicalDrainageForest <- function(x) {
   out
 }
 
+#' Resolve a drainage interval consistent with coupled modules
+#'
+#' @param interval Positive finite numeric scalar in simulation time units,
+#'   or scalar numeric/logical NA (default `NA_real_`) to inherit an interval.
+#' @param coreInterval Positive finite numeric scalar in simulation time units,
+#'   or NULL (default) when unavailable.
+#' @param classifierInterval Positive finite numeric scalar, scalar NA to
+#'   inherit the core interval or 10, or NULL (default) when unavailable.
+#' @return Positive numeric interval; an unspecified interval defaults to 10
+#'   simulation time units if neither coupled module supplies an interval.
+#' @details Stops for invalid values or inconsistent explicit intervals, using
+#'   `all.equal()` tolerance for comparisons. NaN is not treated as unspecified.
 resolveDrainageInterval <- function(
   interval = NA_real_,
   coreInterval = NULL,
   classifierInterval = NULL
 ) {
+  #' Test for a positive finite interval
+  #' @param x Candidate interval.
+  #' @return Logical scalar indicating a positive finite numeric scalar.
+  # Accept only a usable scalar time interval.
   valid <- function(x) is.numeric(x) && length(x) == 1L && is.finite(x) && x > 0
+  #' Test for an explicitly unspecified interval
+  #' @param x Candidate interval.
+  #' @return Logical scalar; TRUE only for scalar numeric/logical NA, not NaN.
   unspecified <- function(x) {
+    # Allow NA as the inheritance marker, but not NaN or other values.
     length(x) == 1L &&
       (is.numeric(x) || is.logical(x)) &&
       is.na(x) &&
       !is.nan(x)
   }
+  # Resolve the classifier interval and check agreement with the core.
   if (!is.null(coreInterval) && !valid(coreInterval)) {
     stop("Biomass_core successionTimestep must be finite and positive.")
   }
@@ -319,6 +392,7 @@ resolveDrainageInterval <- function(
   if (unspecified(interval)) {
     interval <- if (is.null(target)) 10 else target
   }
+  # Reject an invalid drainage interval or a mismatch with the coupled modules.
   if (!valid(interval)) {
     stop("Drainage interval must be a single finite positive number (or NA).")
   }
@@ -331,7 +405,12 @@ resolveDrainageInterval <- function(
   interval
 }
 
+#' Map static predictor names to simulation raster names
+#'
+#' @return Named character vector mapping eight static model columns to their
+#'   simulation object names; excludes the dynamic standtype predictor.
 drainagePredictorMaps <- function() {
+  # Keep model column names separate from their simulation object names.
   c(
     twi = "TWIMap",
     downslope_dist = "DownslopeDistMap",
@@ -347,16 +426,28 @@ drainagePredictorMaps <- function() {
 ##############################################################################
 # Function to read and clean the plot data used to fit the WB_VegBasedDrainageModel
 ##############################################################################
+#' Read and standardize drainage training plots
+#'
+#' @param plotFile CSV path with `Longitude`, `Latitude`, `standtype`, and any
+#'   drainage response and plot attributes. Coordinates are WGS84 degrees.
+#' @param crs Target coordinate reference system accepted by `terra::project()`.
+#' @return Point SpatVector projected to `crs`, with character attributes made
+#'   factors, syntactically valid factor levels, and recoded stand types.
+#' @details Reads the CSV. Removes Well-drained/Poorly-drained prefixes, then
+#'   assumes the legacy ordering of standtype factor levels in the bundled data.
+#'   This is not a general label-based lookup; missing or unrecognized stand
+#'   types can become NA. Requires terra functions on the search path.
 getAndcleanPlotData <- function(plotFile, crs) {
+  # Read the source attributes before standardizing training categories.
   plotDF <- read.csv(plotFile)
 
-  # Purge standtype of drainage info
+  # Remove drainage information so stand type does not reveal the response.
   if ("standtype" %in% names(plotDF)) {
     plotDF$standtype <- sub("Poorly-drained ", "", plotDF$standtype)
     plotDF$standtype <- sub("Well-drained ", "", plotDF$standtype)
   }
 
-  # Convert character columns to factor and fix values (factor names)
+  # Make text attributes categorical with names accepted by model formulas.
   plotDF[] <- lapply(plotDF, function(col) {
     newCol <- col
     if (is.character(newCol)) {
@@ -366,8 +457,7 @@ getAndcleanPlotData <- function(plotFile, crs) {
     newCol
   })
 
-  # Reassign factors to match WB_HartJohnstone classification used in the
-  # WB_WB_HartJohnstoneClasse module
+  # Match the legacy plot categories to the forest classifier's stand types.
   labels <- c(
     "deci",
     "mixed",
@@ -380,11 +470,11 @@ getAndcleanPlotData <- function(plotFile, crs) {
   # levels = c(1L, 2L, 3L, 4L, 5L, 6L, 7L)
   new_codes <- c(3L, 1L, 2L, 4L, 5L, 7L, 6L)[as.integer(plotDF$standtype)]
 
-  # Assign new codes and levels
+  # Attach the model's labels to the recoded stand types.
   # plotDF$standtype <- factor(new_codes, levels = 1:7, labels = terra::levels(plotDF$standtype))
   plotDF$standtype <- factor(new_codes, levels = 1:7, labels = labels)
 
-  # Convert the dataframe to a SpatVector object
+  # Locate plots from WGS84 coordinates, then project to the requested CRS.
   plotPoints <- vect(
     plotDF,
     geom = c("Longitude", "Latitude"),
@@ -399,12 +489,25 @@ getAndcleanPlotData <- function(plotFile, crs) {
 # Define a wrapper function around whitebox functions to make their arguments
 # and result cacheable
 ##############################################################################
+#' Run a Whitebox operation and open its output raster
+#'
+#' @param fun_name Function or name accepted by `do.call()`, normally a
+#'   WhiteboxTools wrapper available on the search path.
+#' @param ... Named tool arguments including `output` (a raster path).
+#'   Optional `cacheable_input` is removed before invoking the tool and serves
+#'   only as a dependency for an enclosing Cache call.
+#' @return SpatRaster opened from `output`; ignores the tool's return value.
+#' @details Runs an external tool and writes its outputs. Requires a working
+#'   WhiteboxTools installation and `rast()` on the search path. This wrapper
+#'   does not cache by itself; tool and raster-opening errors propagate.
 cacheableWhiteboxFct <- function(fun_name, ...) {
+  # Keep the cache dependency out of the arguments sent to Whitebox.
   dots <- list(...)
   dots["cacheable_input"] <- NULL
   # output <- dots$output
   # dots["output"] <- NULL
   # do.call(fun_name, output = output, dots)
+  # Run the tool, then return its file as a raster for downstream processing.
   do.call(fun_name, dots)
   return(rast(dots$output))
 }
@@ -412,6 +515,22 @@ cacheableWhiteboxFct <- function(fun_name, ...) {
 ##############################################################################
 # Generate a TWI map from a MRDEM map
 ##############################################################################
+#' Generate a topographic wetness index raster
+#'
+#' @param dem DEM SpatRaster used as a cache dependency; must match `dem_path`.
+#' @param dem_path Source elevation raster path, with horizontal and vertical
+#'   units appropriate for slope calculation using zfactor = 1.
+#' @param dem_filled_path Output path for the depression-filled DEM.
+#' @param slope_path Output path for slope in the Whitebox default units.
+#' @param flow_acc_path Output path for specific contributing area.
+#' @param final_twi_path Output path for the final wetness index.
+#' @param cachePath Directory for cached intermediate processing.
+#' @param userTags Optional cache tags, default NULL.
+#' @return SpatRaster named `twi`; missing cells follow Whitebox output.
+#' @details Runs WhiteboxTools, writes intermediate/final rasters, updates
+#'   caches, and emits progress messages. The final calculation is not cached
+#'   here; callers must cache it if needed. Requires Cache, raster, and Whitebox
+#'   wrappers on the search path. Tool failures propagate.
 generateTWIMap <- function(
   dem,
   dem_path,
@@ -422,6 +541,7 @@ generateTWIMap <- function(
   cachePath,
   userTags = NULL
 ) {
+  # Fill depressions so water can flow across the elevation grid.
   message("Computing TWIMap (1/4) from MRDEMMap: Filling depressions...")
   dep <- Cache(
     cacheableWhiteboxFct,
@@ -436,6 +556,7 @@ generateTWIMap <- function(
   message(
     "------------------------------------------------------------------------------"
   )
+  # Derive slope from the filled DEM for the wetness calculation.
   message("Computing TWIMap (2/4) from MRDEMMap: Computing slopes...")
   slope <- Cache(
     cacheableWhiteboxFct,
@@ -451,6 +572,7 @@ generateTWIMap <- function(
   message(
     "------------------------------------------------------------------------------"
   )
+  # Estimate the contributing area feeding each cell.
   message("Computing TWIMap (3/4) from MRDEMMap: Flow accumulation...")
   flow <- Cache(
     cacheableWhiteboxFct,
@@ -467,7 +589,7 @@ generateTWIMap <- function(
     "------------------------------------------------------------------------------"
   )
   message("Computing TWIMap (4/4) from MRDEMMap: Final step...")
-  # The final result is not cached. It is the responsability of the caller to cache the result.
+  # Combine contributing area and slope; the caller must cache the final result.
   TWIMap <- cacheableWhiteboxFct(
     cacheable_input = flow + slope,
     fun_name = "wbt_wetness_index",
@@ -482,6 +604,22 @@ generateTWIMap <- function(
 ##############################################################################
 # Generate a Downslope Distance map from a MRDEM map
 ##############################################################################
+#' Generate downslope distance to DEM-derived streams
+#'
+#' @param dem DEM SpatRaster used as a cache dependency; must match `dem_path`.
+#' @param dem_path Source elevation raster path.
+#' @param dem_breach_filled_path Output path for the breached DEM.
+#' @param bf_flow_acc_path Output path for flow accumulation in cell counts.
+#' @param streams_path Output path for streams at a fixed 1000-cell threshold.
+#' @param downslope_dist_path Output distance raster path; distance units follow
+#'   Whitebox's interpretation of the source grid.
+#' @param cachePath Directory for cached intermediate processing.
+#' @param userTags Optional cache tags, default NULL.
+#' @return SpatRaster named `downslope_dist`; missing cells follow Whitebox output.
+#' @details Runs WhiteboxTools with breaching dist = 3, writes intermediate/final
+#'   rasters, updates caches, and emits progress messages. The final calculation
+#'   is not cached here. Requires Cache, raster, and Whitebox wrappers on the
+#'   search path. Tool failures propagate; thresholds are not configurable here.
 generateDownslopeDistMap <- function(
   dem,
   dem_path,
@@ -492,6 +630,7 @@ generateDownslopeDistMap <- function(
   cachePath,
   userTags = NULL
 ) {
+  # Breach depressions to create connected downhill flow paths.
   message(
     "Computing DownslopeDistMap (1/4) from MRDEMMap: Breaching depressions..."
   )
@@ -512,6 +651,7 @@ generateDownslopeDistMap <- function(
   message(
     "Computing DownslopeDistMap (2/4) from MRDEMMap: Flow accumulation from breach filled..."
   )
+  # Count upstream cells to identify concentrated flow.
   flow <- Cache(
     cacheableWhiteboxFct,
     cacheable_input = breach_dep,
@@ -527,6 +667,7 @@ generateDownslopeDistMap <- function(
     "------------------------------------------------------------------------------"
   )
   message("Computing DownslopeDistMap (3/4) from MRDEMMap: Extract streams...")
+  # Mark streams where upstream accumulation reaches the fixed threshold.
   streams <- Cache(
     cacheableWhiteboxFct,
     cacheable_input = flow,
@@ -542,7 +683,7 @@ generateDownslopeDistMap <- function(
     "------------------------------------------------------------------------------"
   )
   message("Computing DownslopeDistMap (4/4) from MRDEMMap: Final step...")
-  # The final result is not cached. It is the responsability of the caller to cache the result.
+  # Measure downhill distance to streams; the caller must cache the final result.
   downslopeDistMap <- cacheableWhiteboxFct(
     cacheable_input = breach_dep + streams,
     fun_name = "wbt_downslope_distance_to_stream",
@@ -558,11 +699,23 @@ generateDownslopeDistMap <- function(
 # Define a wrapper around gdalTranslate for this specific dataset so it's
 # output becomes cacheable
 ##############################################################################
+#' Read and crop a shallow SoilGrids property from its remote VRT
+#'
+#' @param mapName SoilGrids property identifier, for example `"clay"` or `"bdod"`.
+#' @param destinationPath Existing directory for the cropped GeoTIFF.
+#' @return Disk-backed SpatRaster in native SoilGrids units, from
+#'   `SoilGrids_<mapName>_0-5cm_mean.tif`.
+#' @details Accesses ISRIC over the network, crops to a fixed western-Canada
+#'   bounding box in source coordinates, and overwrites the destination file.
+#'   Coverage is regional, not global. Requires terra functions on the search
+#'   path; this wrapper does not cache by itself. Read/write failures propagate.
 cacheableGdalTranslateVRT <- function(mapName, destinationPath) {
+  # Read the remote shallow-soil layer and limit it to the fixed regional extent.
   baseURL <- "/vsicurl?max_retry=3&retry_delay=1&list_dir=no&url=https://files.isric.org/soilgrids/latest/data/"
   vrt_rast <- rast(paste0(baseURL, mapName, "/", mapName, "_0-5cm_mean.vrt"))
   cropped_rast <- crop(vrt_rast, ext(-13597717, -10879995, 5233135, 7513741))
 
+  # Save a local raster so later preparation does not need the remote VRT.
   processedFilePath <- file.path(
     destinationPath,
     paste0('SoilGrids_', mapName, "_0-5cm_mean.tif")
@@ -575,6 +728,13 @@ cacheableGdalTranslateVRT <- function(mapName, destinationPath) {
 ##############################################################################
 # Download and patch CANSIS soil maps with SoilGrids data
 ##############################################################################
+#' Write SoilGrids input with floating-point NoData encoding
+#'
+#' @param from SpatRaster to encode before interpolation; NA cells stay missing.
+#' @param filename New output raster path; existing files are not overwritten.
+#' @return Disk-backed SpatRaster returned by `terra::writeRaster()`.
+#' @details Writes tiled, LZW-compressed FLT4S data with NoData = -9999 to prevent
+#'   UInt32 NoData leakage into reprojection. Stops when writing fails.
 writeSoilGridsFloatInput <- function(from, filename) {
   # UInt32's maximum-value NoData code can leak into disk-backed reprojection.
   # Re-encode missing cells before any interpolation, not after it.
@@ -604,7 +764,17 @@ cansisValidProvinces <- c(
   "YT"
 )
 
+#' Construct a provincial CANSIS raster filename
+#'
+#' @param mapName CANSIS property identifier, for example `"Clay"`.
+#' @param province One non-missing Canadian province/territory postal code;
+#'   case and surrounding whitespace are normalized.
+#' @param depth Character depth tag, default `"X0_5_cm"` (0--5 cm).
+#' @return Character filename for the 100 m, 1980--2000 v1 product, accounting
+#'   for Yukon's date separator. Stops on unsupported province codes.
+#' @details Does not check property or depth availability against the server.
 cansisProvincialFileName <- function(mapName, province, depth = "X0_5_cm") {
+  # Normalize the jurisdiction code and reject unsupported values.
   province <- toupper(trimws(as.character(province)))
   if (
     length(province) != 1L ||
@@ -621,18 +791,34 @@ cansisProvincialFileName <- function(mapName, province, depth = "X0_5_cm") {
   paste0(mapName, "_", depth, "_100m", periodTag, "_", province, ".tif")
 }
 
+#' Find Canadian jurisdictions intersecting an optionally buffered area
+#'
+#' @param area SpatVector study area or SpatRaster whose rectangular extent
+#'   defines the search area; a defined CRS is required.
+#' @param provinces Optional boundary SpatVector or input for `terra::vect()`,
+#'   containing `postal` or `iso_3166_2` codes. NULL (default) uses Natural Earth.
+#' @param bufferMeters Positive finite numeric scalar buffer in metres, default
+#'   10000; other values disable buffering.
+#' @param cachePath Boundary-download directory, default `tempdir()`.
+#' @return Sorted unique supported postal codes. Missing/empty codes are dropped;
+#'   unknown codes, absent code fields, or no intersections cause an error.
+#' @details Uses installed Natural Earth data or downloads/extracts boundaries
+#'   into `cachePath`. Reprojects boundaries when needed. Supply boundaries to
+#'   avoid network access; supplied features must describe Canadian jurisdictions.
 getCANSISProvinceCodes <- function(
   area,
   provinces = NULL,
   bufferMeters = 10000,
   cachePath = tempdir()
 ) {
+  # Use a polygon search area, taking the full extent when given a raster.
   if (inherits(area, "SpatRaster")) {
     area <- terra::as.polygons(terra::ext(area), crs = terra::crs(area))
   } else if (!inherits(area, "SpatVector")) {
     stop("area must be a SpatVector or SpatRaster.")
   }
 
+  # Prefer installed boundaries and download them only when needed.
   if (is.null(provinces)) {
     if (
       requireNamespace("rnaturalearth", quietly = TRUE) &&
@@ -666,6 +852,7 @@ getCANSISProvinceCodes <- function(
   } else {
     area
   }
+  # Put boundaries on the search-area CRS before testing intersections.
   if (!terra::same.crs(provinces, searchArea)) {
     provinces <- terra::project(provinces, terra::crs(searchArea))
   }
@@ -677,6 +864,7 @@ getCANSISProvinceCodes <- function(
     )
   }
 
+  # Read postal codes from either supported boundary schema.
   matched <- provinces[hits, ]
   codes <- if ("postal" %in% names(matched)) {
     as.character(matched$postal)
@@ -687,6 +875,7 @@ getCANSISProvinceCodes <- function(
       "Province boundary layer must contain a 'postal' or 'iso_3166_2' column."
     )
   }
+  # Return clean, unique codes only after checking that they are supported.
   codes <- sort(unique(toupper(trimws(codes))))
   codes <- codes[!is.na(codes) & nzchar(codes)]
   unknown <- setdiff(codes, cansisValidProvinces)
@@ -704,12 +893,28 @@ getCANSISProvinceCodes <- function(
   codes
 }
 
+#' Download a provincial CANSIS raster with retries
+#'
+#' @param url Single raster download URL.
+#' @param destFile Destination file path; parent directories are created.
+#' @param overwrite Logical flag, default FALSE, allowing replacement of a
+#'   readable nonempty raster instead of reuse.
+#' @param maxAttempts Positive integer number of attempts, default 3.
+#' @return Destination path after reuse or successful download.
+#' @details Reuse checks only that a nonempty raster header opens with at least
+#'   one layer, not full content integrity. Unreadable nonempty reuse candidates
+#'   are removed. Downloads to a process-specific part file, checks its header,
+#'   and replaces the destination. Uses curl with ALPN disabled, a 60-second
+#'   connection timeout, and an 1800-second request timeout. Sleeps between
+#'   retries; stops after exhaustion. May create/replace/remove files; cleans
+#'   partial downloads on exit.
 downloadCANSISProvincialFile <- function(
   url,
   destFile,
   overwrite = FALSE,
   maxAttempts = 3L
 ) {
+  # Reuse an existing raster only when its header can be opened.
   dir.create(dirname(destFile), recursive = TRUE, showWarnings = FALSE)
   if (
     !isTRUE(overwrite) &&
@@ -744,6 +949,7 @@ downloadCANSISProvincialFile <- function(
       connecttimeout = 60L,
       timeout = 1800L
     )
+    # Validate the downloaded raster header before publishing the file.
     ok <- tryCatch(
       {
         curl::curl_download(
@@ -761,6 +967,7 @@ downloadCANSISProvincialFile <- function(
         FALSE
       }
     )
+    # Replace the destination only after a download passes the header check.
     if (isTRUE(ok)) {
       if (file.exists(destFile)) {
         unlink(destFile)
@@ -776,6 +983,7 @@ downloadCANSISProvincialFile <- function(
       }
       return(destFile)
     }
+    # Pause between retries and report the last error if all attempts fail.
     if (attempt < maxAttempts) Sys.sleep(2 * attempt)
   }
   stop(
@@ -788,7 +996,19 @@ downloadCANSISProvincialFile <- function(
   )
 }
 
+#' Combine provincial rasters using a virtual mosaic when aligned
+#'
+#' @param files Nonempty character vector of existing raster paths.
+#' @param vrtFile Output VRT path for multiple tiles with matching CRS,
+#'   resolution, and grid origin.
+#' @return SpatRaster opened directly for one tile, a VRT for aligned tiles,
+#'   or the result of `terra::merge()` for other grids.
+#' @details Stops for missing inputs. The VRT branch creates directories and
+#'   overwrites `vrtFile`; source tiles must remain available. Other grids may
+#'   use temporary files and retain terra's overlap/missing-value behavior.
+#'   Alignment checks do not guarantee that otherwise differing tiles can merge.
 mergeCANSISProvincialRasters <- function(files, vrtFile) {
+  # Require all source files; a single tile needs no mosaic.
   if (!length(files) || !all(file.exists(files))) {
     stop("All provincial CANSIS raster files must exist before merging.")
   }
@@ -796,6 +1016,7 @@ mergeCANSISProvincialRasters <- function(files, vrtFile) {
     return(terra::rast(files[1L]))
   }
 
+  # Compare grids to decide whether a lightweight virtual mosaic is possible.
   rasters <- lapply(files, terra::rast)
   ref <- rasters[[1L]]
   aligned <- all(vapply(
@@ -821,6 +1042,28 @@ mergeCANSISProvincialRasters <- function(files, vrtFile) {
   terra::merge(terra::sprc(rasters))
 }
 
+#' Prepare provincial CANSIS soils and fill gaps from SoilGrids
+#'
+#' @param mapName CANSIS property identifier included in `CANSISMapToProcess`.
+#' @param plotAndPixelGroupArea SpatVector covering plots and simulation pixels,
+#'   used for province selection, cropping, and masking.
+#' @param plotAndPixelGroupAreaRast Target SpatRaster defining output geometry.
+#' @param CANSISMapToProcess CANSIS identifiers with exactly one `mapName` match.
+#' @param equivSoilGridsMaps Corresponding SoilGrids identifiers in the same order.
+#' @param destinationPath Existing directory for downloaded and processed files.
+#' @param cachePath Directory for cached processing and boundary downloads.
+#' @param userTags Optional cache tags, default NULL.
+#' @return SpatRaster named with lowercase `mapName`, using CANSIS values where
+#'   available and SoilGrids elsewhere. SoilGrids bdod is divided by 100, other
+#'   properties by 10, to match the expected CANSIS numeric scale. Cells missing
+#'   from both sources remain NA.
+#' @details May download soils/boundaries, writes rasters and a VRT, updates
+#'   caches, and emits progress messages. Uses bilinear resampling and shallow
+#'   (0--5 cm) SoilGrids data with fixed regional coverage. Callers must ensure
+#'   property/unit compatibility. Existing floating-point SoilGrids outputs are
+#'   not overwritten on cache misses. The final cover operation is not cached
+#'   here. Requires terra/reproducible helpers on the search path; failures
+#'   propagate.
 getAndPatchCANSISSoilMap <- function(
   mapName,
   plotAndPixelGroupArea,
@@ -831,6 +1074,7 @@ getAndPatchCANSISSoilMap <- function(
   cachePath,
   userTags = NULL
 ) {
+  # Identify the soil property and the provincial tiles needed for this area.
   varMapName <- paste0("WB_VBD_", mapName, "Map") # e.g. WB_VBD_clayMap
   message(
     "Downloading/merging/cropping/reprojecting/resampling and masking ",
@@ -853,6 +1097,7 @@ getAndPatchCANSISSoilMap <- function(
     paste(provinces, collapse = ", ")
   )
 
+  # Reuse or download each provincial source before combining the tiles.
   provFiles <- vapply(
     provinces,
     function(prov) {
@@ -865,6 +1110,7 @@ getAndPatchCANSISSoilMap <- function(
     character(1)
   )
 
+  # Combine the selected tiles into one source for spatial preparation.
   vrtFile <- file.path(
     destinationPath,
     paste0(
@@ -877,6 +1123,7 @@ getAndPatchCANSISSoilMap <- function(
   )
   mergedCansis <- mergeCANSISProvincialRasters(provFiles, vrtFile = vrtFile)
 
+  # Align and mask CANSIS to the study grid, caching the prepared result.
   postProcessedPath <- file.path(
     destinationPath,
     paste0("CANSIS_", mapName, nameEnd, "_postProcessed", ext)
@@ -898,11 +1145,11 @@ getAndPatchCANSISSoilMap <- function(
     overwrite = TRUE
   )
 
-  # Ensure the raster variable has the right name
+  # Use the predictor name expected by the model.
   names(rast) <- tolower(mapName)
 
   #-------------------------------------------------------------------------------
-  # Download, process and cache SoilGrids soil data to patch CANSIS one
+  # Prepare the matching SoilGrids property to fill gaps in CANSIS.
   # https://www.isric.org/explore/soilgrids
   # https://files.isric.org/soilgrids/latest/data/
   SGMapName <- equivSoilGridsMaps[[which(CANSISMapToProcess == mapName)]]
@@ -918,6 +1165,7 @@ getAndPatchCANSISSoilMap <- function(
     userTags = c(userTags, paste0('SoilGrids_0-5cm_mean_', SGMapName, ".tif"))
   )
 
+  # Fix the missing-value encoding before interpolation can spread bad values.
   sgrast <- Cache(
     writeSoilGridsFloatInput,
     from = sgrast,
@@ -937,6 +1185,7 @@ getAndPatchCANSISSoilMap <- function(
     SGMapName,
     "..."
   )
+  # Align SoilGrids to the same grid and mask as CANSIS.
   patchRast <- Cache(
     postProcess,
     sgrast,
@@ -966,7 +1215,7 @@ getAndPatchCANSISSoilMap <- function(
     mapName,
     " raster NAs with SoilGrids values..."
   )
-  # The final result is not cached. It is the responsability of the caller to cache the result.
+  # Convert SoilGrids units and fill only CANSIS gaps; callers cache the result.
   rast <- cover(
     rast,
     patchRast / ifelse(SGMapName == "bdod", 100, 10)
@@ -978,11 +1227,24 @@ getAndPatchCANSISSoilMap <- function(
 ##############################################################################
 # Fit the drainage model with plot data points
 ##############################################################################
+#' Extract named drainage predictors at plot locations
+#'
+#' @param plotPoints Point SpatVector with a CRS compatible with the rasters.
+#' @param covariateMapList Uniquely named list of single-layer SpatRasters;
+#'   list names determine the output predictor columns.
+#' @param pixelDist Search radius in pixels, default 0, multiplied by each
+#'   raster's mean cell resolution to obtain its coordinate-unit search radius.
+#' @return Point SpatVector with predictor attributes added or replaced.
+#'   Missing results remain NA; no rows are removed.
+#' @details Uses bilinear extraction with terra's categorical-layer handling.
+#'   Stops for invalid names, layer counts, or unexpected extraction shapes.
+#'   Does not explicitly reproject inputs or validate `pixelDist`.
 extractDrainagePredictors <- function(
   plotPoints,
   covariateMapList,
   pixelDist = 0
 ) {
+  # Require stable predictor names before adding attributes to the plots.
   predictorNames <- names(covariateMapList)
   if (
     is.null(predictorNames) ||
@@ -992,6 +1254,7 @@ extractDrainagePredictors <- function(
   ) {
     stop("Covariate maps must have unique, nonempty predictor names.")
   }
+  # Extract one layer at a time so each model column has a clear source.
   for (predictor in predictorNames) {
     raster <- covariateMapList[[predictor]]
     if (is.null(raster) || terra::nlyr(raster) != 1L) {
@@ -999,6 +1262,7 @@ extractDrainagePredictors <- function(
     }
     # File-backed layer names are not part of the model's predictor schema.
     names(raster) <- predictor
+    # Search nearby cells using a radius scaled to this raster's resolution.
     extracted <- terra::extract(
       raster,
       plotPoints,
@@ -1017,11 +1281,33 @@ extractDrainagePredictors <- function(
   plotPoints
 }
 
+#' Fit and evaluate the drainage random-forest classifier
+#'
+#' @param plotPoints Point SpatVector with a two-level factor `drainage` response
+#'   using valid class names, and optional `X` and `plot` identifiers.
+#' @param covariateMapList Named list of single-layer predictor SpatRasters
+#'   accepted by `extractDrainagePredictors()`; names become model columns.
+#' @param pixelDist Extraction search radius in pixels, default 0; see
+#'   `extractDrainagePredictors()` for conversion to coordinate units.
+#' @return Fitted caret `train` object for random-forest classification. Other
+#'   plot attributes except `X` and `plot` also enter the model formula.
+#' @details Removes rows missing named predictors or response, then partitions
+#'   approximately 70 percent for training and 30 percent for testing. Uses
+#'   repeated cross-validation (five repeats), down-sampling, class probabilities,
+#'   and tuneLength = 10. Adequate observations in both classes are assumed;
+#'   sample sizes are not explicitly checked. Resets the global random seed to
+#'   1990 for splitting and again for training, updates the model cache, and
+#'   prints the model, test-set confusion matrix, and variable importance.
+#'   Removed rows trigger writing/overwriting `plotPointsRemoved.shp` under
+#'   `getPaths()$output`. Requires that path helper and caret/reproducible/terra
+#'   helpers on the search path. Metrics are diagnostics, not proof of scientific
+#'   accuracy or spatial generalization; the split ignores spatial dependence.
 fit_WB_VegBasedDrainageModel <- function(
   plotPoints,
   covariateMapList,
   pixelDist = 0
 ) {
+  # Attach raster predictors to the observed drainage plots.
   nbPlotPoints <- nrow(plotPoints)
   message(
     "Fitting a model using the plot points provided in the data folder (n=",
@@ -1043,7 +1329,7 @@ fit_WB_VegBasedDrainageModel <- function(
     "------------------------------------------------------------------------------"
   )
 
-  # Keep rows where specified columns are not NA
+  # Train only on plots with complete predictors and response.
   modelData <- as.data.frame(plotPoints)
   varToKeep <- names(covariateMapList)
   if ("drainage" %in% names(plotPoints)) {
@@ -1052,6 +1338,7 @@ fit_WB_VegBasedDrainageModel <- function(
   keeps <- complete.cases(modelData[, varToKeep])
   modelData <- modelData[keeps, ]
 
+  # Save excluded plot locations so missing coverage can be investigated.
   if (nrow(modelData) < nbPlotPoints) {
     message(
       "------------------------------------------------------------------------------"
@@ -1089,13 +1376,13 @@ fit_WB_VegBasedDrainageModel <- function(
     )
   }
 
-  # Remove the "X" and the "plot" columns
+  # Exclude identifiers so they cannot become model predictors.
   modelData <- modelData[, !(names(modelData) %in% c("X", "plot"))]
 
   # Convert the standtype from factor to numeric so the model recognize the standtype raster values
   #modelData$standtype <- as.integer(modelData$standtype)
 
-  # Split the plot data into training and test data
+  # Keep a repeatable, class-stratified test split outside model training.
   set.seed(1990)
   inTraining <- caret::createDataPartition(
     modelData$drainage,
@@ -1114,7 +1401,7 @@ fit_WB_VegBasedDrainageModel <- function(
     ")..."
   )
 
-  # Parametrize the training algorithm
+  # Tune with repeated cross-validation and down-sample classes within resampling.
   set.seed(1990)
   fitControl <- caret::trainControl(
     method = "repeatedcv",
@@ -1124,7 +1411,7 @@ fit_WB_VegBasedDrainageModel <- function(
     classProbs = TRUE
   )
 
-  # Fit the model using all the covariate present in the modeldata frame
+  # Fit or retrieve the cached random forest using the remaining attributes.
   message("Fitting the drainage model...")
   drainageModel <- Cache(
     train,
@@ -1145,11 +1432,13 @@ fit_WB_VegBasedDrainageModel <- function(
   message(
     "------------------------------------------------------------------------------"
   )
+  # Report held-out classification results separately from training summaries.
   print(confusionMatrix(predict(drainageModel, testSet), testSet$drainage))
 
   message(
     "------------------------------------------------------------------------------"
   )
+  # Show predictor importance and return the fitted model for map prediction.
   print(varImp(drainageModel))
   return(drainageModel)
 }
