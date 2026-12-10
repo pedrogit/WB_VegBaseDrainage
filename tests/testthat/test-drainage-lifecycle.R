@@ -35,13 +35,19 @@ drainageTestInputs <- function(e) {
   )
   sim <- list(
     WB_HartJohnstoneForestClassesMap = r,
-    WB_VegBasedDrainageModel = structure(list(), class = "suppliedModel")
+    WB_VegBasedDrainageModel = drainageTestModel(e)
   )
   for (nm in e$drainagePredictorMaps()) {
     sim[[nm]] <- terra::init(r, 1)
     names(sim[[nm]]) <- paste0("incoming_", nm)
   }
   sim
+}
+
+# Metadata-only fixture for tests that do not invoke model prediction.
+drainageTestModel <- function(e) {
+  structure(list(modelType = "Classification", coefnames = names(e$drainagePredictorMaps())),
+            class = c("suppliedModel", "train"))
 }
 
 testthat::test_that("drainage interval defaults and invalid values are explicit", {
@@ -258,7 +264,7 @@ testthat::test_that("training waits for classification and retains predictor cov
       c("standtype", names(e$drainagePredictorMaps()))
     )
     testthat::expect_true(terra::compareGeom(covariateMapList$twi, sim$TWIMap))
-    structure(list(), class = "suppliedModel")
+    drainageTestModel(e)
   }
   out <- e$fitDrainageModelIfReady(out)
   testthat::expect_true(fitted)
@@ -314,7 +320,7 @@ testthat::test_that("training can bootstrap before classification with supplied 
       names(covariateMapList),
       names(e$drainagePredictorMaps())
     )
-    structure(list(), class = "suppliedModel")
+    drainageTestModel(e)
   }
   out <- e$fitDrainageModelIfReady(sim, allowDefer = TRUE)
   testthat::expect_s3_class(out$WB_VegBasedDrainageModel, "suppliedModel")
@@ -390,6 +396,53 @@ testthat::test_that("single-process prediction preserves canonical schema and mi
     )
     testthat::expect_identical(names(sim$TWIMap), "incoming_TWIMap")
   }
+})
+
+testthat::test_that("supplied models prepare and predict with only their required layers", {
+  testthat::skip_if_not_installed("randomForest")
+  testthat::skip_if_not_installed("caret")
+  e <- drainageTestEnv()
+  e$Cache <- function(...) stop("unexpected preparation for an unused layer")
+  e$ncell <- terra::ncell
+  e$P <- function(sim) list(MRDEMMode = "localOnly", predictionWorkers = 1L)
+  train <- data.frame(twi = rep(1:2, each = 10), drainage = factor(
+    rep(c("poorly.drained", "well.drained"), each = 10)))
+  grid <- drainageTestInputs(e)$WB_HartJohnstoneForestClassesMap
+  for (model in list(
+    randomForest::randomForest(drainage ~ twi, train, ntree = 1, replace = FALSE, sampsize = nrow(train)),
+    caret::train(drainage ~ twi, data = train, method = "rf",
+                 trControl = caret::trainControl(method = "none"), tuneGrid = data.frame(mtry = 1),
+                 ntree = 1, replace = FALSE, sampsize = nrow(train))
+  )) {
+    sim <- list(WB_VegBasedDrainageModel = model, WB_HartJohnstoneForestClassesMap = grid,
+                TWIMap = terra::setValues(grid, c(1, 2, NA, 2)), AspectMap = "unused")
+    ready <- e$.inputObjects(sim)
+    testthat::expect_identical(ready$AspectMap, "unused")
+    out <- e$reComputeDrainageMap(ready)$WB_VegBasedDrainageMap
+    testthat::expect_equal(as.numeric(terra::values(out)), c(1, 2, NA, NA))
+    sim$TWIMap <- NULL
+    testthat::expect_error(e$reComputeDrainageMap(sim), "TWIMap")
+    testthat::expect_error(e$computeDrainageMap(model, grid, terra::init(grid, Inf)), "twi.*infinite")
+  }
+  names(train)[1] <- "unmapped"
+  model <- randomForest::randomForest(drainage ~ unmapped, train, ntree = 1)
+  testthat::expect_error(e$drainagePredictorSchema(model), "No drainage raster source.*unmapped")
+})
+
+testthat::test_that("observed categories must match labels from the fitted formula", {
+  testthat::skip_if_not_installed("caret")
+  testthat::skip_if_not_installed("randomForest")
+  e <- drainageTestEnv()
+  train <- data.frame(standtype = factor(rep(c("deci", "spruce"), each = 10)), drainage = factor(
+    rep(c("well.drained", "poorly.drained"), each = 10)))
+  model <- caret::train(drainage ~ standtype, data = train, method = "rf",
+                        trControl = caret::trainControl(method = "none"), tuneGrid = data.frame(mtry = 1),
+                        ntree = 1, replace = FALSE, sampsize = nrow(train))
+  testthat::expect_identical(names(e$drainagePredictorSchema(model)), "standtype")
+  grid <- drainageTestInputs(e)$WB_HartJohnstoneForestClassesMap
+  testthat::expect_error(e$computeDrainageMap(model, grid), "standtype.*jackpine")
+  grid <- terra::setValues(grid, c(7, 1, 1, NA))
+  testthat::expect_equal(as.numeric(terra::values(e$computeDrainageMap(model, grid))), c(1, 2, 2, NA))
 })
 
 testthat::test_that("prediction worker counts are validated", {

@@ -155,14 +155,22 @@ fitDrainageModelIfReady <- function(sim, allowDefer = FALSE) {
   sim
 }
 
+#' Align only the static rasters needed for drainage prediction
+#' @param sim SpaDES state containing the fitted model and predictor rasters.
+#' @param template Single-layer prediction grid.
+#' @return Updated state with required static rasters aligned; unused inputs are untouched.
+#' @details Uses nearest-neighbor for categorical rasters and ecoprovince codes,
+#'   and bilinear interpolation otherwise. Reprojection may write temporary files.
 alignDrainagePredictionInputs <- function(sim, template) {
   validateDrainageRaster(template, "prediction grid")
-  for (nm in drainagePredictorMaps()) {
+  required <- intersect(names(drainagePredictorSchema(sim$WB_VegBasedDrainageModel)), names(drainagePredictorMaps()))
+  # Match named predictors to their simulation objects and align them as needed.
+  for (nm in drainagePredictorMaps()[required]) {
     x <- sim[[nm]]
     validateDrainageRaster(x, nm)
     if (!terra::compareGeom(x, template, stopOnError = FALSE)) {
       # Province codes are categories; interpolation would invent invalid codes.
-      method <- if (nm == "EcoProvincesMap") "near" else "bilinear"
+      method <- if (nm == "EcoProvincesMap" || is.factor(x)) "near" else "bilinear"
       x <- terra::project(x, template, method = method)
     }
     sim[[nm]] <- x
@@ -170,7 +178,13 @@ alignDrainagePredictionInputs <- function(sim, template) {
   sim
 }
 
+#' Predict drainage for the current forest map
+#' @param sim SpaDES state with the current forest grid and drainage inputs.
+#' @return Updated state containing the fitted model and drainage class raster.
+#' @details Fits a model if necessary, aligns the required predictors, and may
+#'   start temporary prediction workers if configured.
 reComputeDrainageMap <- function(sim) {
+  # The forest grid is required even if stand type is not a model predictor.
   if (is.null(sim$WB_HartJohnstoneForestClassesMap))
     stop("Drainage prediction requires WB_HartJohnstoneForestClassesMap; the classifier must run first.")
   sim <- fitDrainageModelIfReady(sim)
@@ -230,6 +244,8 @@ reComputeDrainageMap <- function(sim) {
   # Use our own plotPoints data if none is supplied
   ##############################################################################
   needsTraining <- is.null(sim$WB_VegBasedDrainageModel)
+  requiredMaps <- unname(drainagePredictorMaps()[intersect(
+    names(drainagePredictorSchema(sim$WB_VegBasedDrainageModel)), names(drainagePredictorMaps()))])
   if (is.null(sim$plotPoints) && needsTraining){
     message("##############################################################################")   
     message("plotPoints not supplied.")   
@@ -280,7 +296,7 @@ reComputeDrainageMap <- function(sim) {
   # Download and postProcess the Medium Resolution Digital Elevation Model (MRDEM)
   # for Canada if required
   ##############################################################################
-  terrainMaps <- c("TWIMap", "DownslopeDistMap", "AspectMap")
+  terrainMaps <- intersect(c("TWIMap", "DownslopeDistMap", "AspectMap"), requiredMaps)
   missingTerrain <- terrainMaps[!vapply(terrainMaps, suppliedElsewhere, logical(1), sim = sim)]
   suppliedDEM <- suppliedElsewhere("MRDEMMap", sim)
   if (length(missingTerrain) && suppliedDEM) {
@@ -458,7 +474,8 @@ reComputeDrainageMap <- function(sim) {
   CANSISMapToProcess <- c("Clay", "Sand", "Silt", "BD") # BD is bulk_density
   equivSoilGridsMaps <- c("clay", "sand", "silt", "bdod") # bdod is bulk_density
 
-  sapply(CANSISMapToProcess, function(mapName){
+  neededSoils <- CANSISMapToProcess[paste0("WB_VBD_", CANSISMapToProcess, "Map") %in% requiredMaps]
+  sapply(neededSoils, function(mapName){
     varMapName <- paste0("WB_VBD_", mapName, "Map") # e.g. WB_VBD_clayMap
     if (!suppliedElsewhere(varMapName, sim)){
       message("##############################################################################")   
@@ -497,7 +514,7 @@ reComputeDrainageMap <- function(sim) {
   # Download, process and cache ecoprovince if it is not supplied
   # https://www.epa.gov/eco-research/ecoregions-north-america
   ##############################################################################
-  if(!suppliedElsewhere("EcoProvincesMap", sim)){
+  if ("EcoProvincesMap" %in% requiredMaps && !suppliedElsewhere("EcoProvincesMap", sim)) {
     message("##############################################################################")   
     message("EcoProvincesMap not supplied.")   
     message("Downloading and projecting raster NAs with SoilGrids values...")

@@ -38,6 +38,8 @@ The interval follows the coupled core or classifier interval, falling back to 10
 
 To avoid feeding the predicted drainage back into its own predictor, forest maps used for training extraction and prediction are converted locally to canonical `standtype` classes: 1–6 are `deci`, `mixed`, `conimix`, `jackpine`, `larch`, and `spruce`; class 7 is collapsed to 6. Only codes 1–7 and NA are accepted, and the input forest raster is not changed. Supplied plot stand types should likewise be drainage-independent.
 
+A supplied caret or randomForest classifier is checked for its required raster columns. The module prepares and aligns only those layers; for example, a model using only `twi` does not need soils, aspect, downslope distance, or ecoprovince. The forest raster still supplies the prediction grid and mask, even if `standtype` is not a predictor. A required layer that is unavailable at prediction, an unsupported model column, an unexpected category in a populated cell, or an infinite predictor value produces a named error. Missing cells remain unpredicted. When fitting a new model, the module still prepares the default training covariates.
+
 WB_VegBasedDrainage is dynamic because it depends on forest classes produced by WB_HartJohnstoneForestClasses which is itself dynamic. As relative tree species' biomass change through time, the forest classification is updated, which in turn influences the predicted drainage classes.
 
 ### Authors and Citation

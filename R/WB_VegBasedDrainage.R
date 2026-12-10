@@ -176,8 +176,8 @@ processFingerprintedDEM <- function(
 
 #' Predict drainage classes on the current forest grid
 #'
-#' @param WB_VegBasedDrainageModel Non-NULL model accepted by `terra::predict()`,
-#'   normally a fitted caret random-forest classifier.
+#' @param WB_VegBasedDrainageModel Fitted caret or randomForest classifier with
+#'   named, raster-backed predictors.
 #' @param HJForestClassesMap Single-layer SpatRaster with forest codes 1--7 or NA.
 #' @param TWIMap Single-layer topographic wetness index SpatRaster.
 #' @param DownslopeDistMap Single-layer downslope-distance SpatRaster in the
@@ -191,9 +191,10 @@ processFingerprintedDEM <- function(
 #' @param predictionWorkers Finite positive integer process count, default 1.
 #' @return Factor SpatRaster named `drainage`: 1 = poorly.drained,
 #'   2 = well.drained, and NA where predictors are missing.
-#' @details Stops for a missing model, invalid forest codes, invalid worker count,
-#'   or mismatched raster geometry. All predictor grids must match the forest
-#'   grid. Forest class 7 is locally collapsed to 6 without changing the input.
+#' @details Only predictors used by the model are required; omitted layers default
+#'   to NULL. Required grids must match the forest grid. Missing layers, unknown
+#'   categories and infinite values fail before prediction. NA and NaN are treated
+#'   as missing. Forest class 7 is locally collapsed to 6 without changing the input.
 #'   Multiple workers start a temporary cluster using the current library paths
 #'   and caret/randomForest; the cluster is stopped on exit. Raster operations
 #'   may use temporary files. Random-forest vote ties may consume random numbers;
@@ -201,14 +202,14 @@ processFingerprintedDEM <- function(
 computeDrainageMap <- function(
   WB_VegBasedDrainageModel,
   HJForestClassesMap,
-  TWIMap,
-  DownslopeDistMap,
-  AspectMap,
-  WB_VBD_ClayMap,
-  WB_VBD_SandMap,
-  WB_VBD_SiltMap,
-  WB_VBD_BDMap,
-  EcoProvincesMap,
+  TWIMap = NULL,
+  DownslopeDistMap = NULL,
+  AspectMap = NULL,
+  WB_VBD_ClayMap = NULL,
+  WB_VBD_SandMap = NULL,
+  WB_VBD_SiltMap = NULL,
+  WB_VBD_BDMap = NULL,
+  EcoProvincesMap = NULL,
   predictionWorkers = 1L
 ) {
   # Check the model and worker count before preparing predictor layers.
@@ -216,10 +217,11 @@ computeDrainageMap <- function(
   if (is.null(WB_VegBasedDrainageModel)) {
     stop("Drainage prediction requires a fitted WB_VegBasedDrainageModel.")
   }
-  # Remove drainage labels from forest classes and collect the predictors.
-  newForestClassesMap <- canonicalDrainageForest(HJForestClassesMap)
+  schema <- drainagePredictorSchema(WB_VegBasedDrainageModel)
+  validateDrainageRaster(HJForestClassesMap, "WB_HartJohnstoneForestClassesMap")
+  # Use the forest map as the grid and mask, not necessarily as a predictor.
   maps <- list(
-    standtype = newForestClassesMap,
+    standtype = if ("standtype" %in% names(schema)) canonicalDrainageForest(HJForestClassesMap),
     twi = TWIMap,
     downslope_dist = DownslopeDistMap,
     aspect = AspectMap,
@@ -228,15 +230,16 @@ computeDrainageMap <- function(
     silt = WB_VBD_SiltMap,
     bd = WB_VBD_BDMap,
     ecoprov = EcoProvincesMap
-  )
+  )[names(schema)]
   # Require matching grids so each cell describes the same location.
   for (nm in names(maps)) {
     validateDrainageRaster(maps[[nm]], nm)
     if (
-      !terra::compareGeom(newForestClassesMap, maps[[nm]], stopOnError = FALSE)
+      !terra::compareGeom(HJForestClassesMap, maps[[nm]], stopOnError = FALSE)
     ) {
       stop("Drainage predictor geometry does not match forest map: ", nm)
     }
+    maps[[nm]] <- validateDrainagePredictor(maps[[nm]], nm, schema[[nm]])
   }
   predictors <- do.call(c, unname(maps))
   # Model columns must not depend on the names carried by incoming rasters.
@@ -261,6 +264,9 @@ computeDrainageMap <- function(
     cores = workers,
     cpkgs = c("caret", "randomForest")
   )
+  if (!"standtype" %in% names(schema)) {
+    WB_VegBasedDrainageMap <- terra::mask(WB_VegBasedDrainageMap, HJForestClassesMap)
+  }
 
   # Label the two drainage classes for downstream modules.
   WB_VegBasedDrainageMap <- terra::as.factor(WB_VegBasedDrainageMap)
@@ -272,6 +278,70 @@ computeDrainageMap <- function(
   # Use the output layer name expected by the coupled simulation.
   names(WB_VegBasedDrainageMap) <- "drainage"
   return(WB_VegBasedDrainageMap)
+}
+
+#' Find the raster columns and category labels required by a fitted drainage model
+#' @param model Fitted caret `train` or `randomForest` classification model.
+#'   NULL means the module still needs the default training covariates.
+#' @return Named list in model input order; NULL entries are numeric, character
+#'   vectors are the model's training labels. For caret formulas, these are the
+#'   original columns, not the dummy variables in its internal forest.
+#' @details Stops for unsupported model metadata or columns without raster sources.
+drainagePredictorSchema <- function(model) {
+  supported <- c("standtype", names(drainagePredictorMaps()))
+  if (is.null(model)) return(setNames(vector("list", length(supported)), supported))
+  # Caret formulas encode factors internally; use their original input names.
+  if (inherits(model, "train") && identical(model$modelType, "Classification")) {
+    if (is.null(model$terms)) {
+      labels <- model$finalModel$forest$xlevels
+      columns <- if (is.null(model$coefnames)) names(labels) else model$coefnames
+    } else {
+      columns <- all.vars(stats::delete.response(model$terms))
+      labels <- model$xlevels
+    }
+  } else if (inherits(model, "randomForest") && identical(model$type, "classification")) {
+    labels <- model$forest$xlevels
+    columns <- names(labels)
+  } else {
+    stop("Drainage requires a fitted caret or randomForest classification model.")
+  }
+  if (!length(columns) || anyNA(columns) || any(!nzchar(columns)) || anyDuplicated(columns)) {
+    stop("Cannot determine named predictors from the fitted drainage model.")
+  }
+  unknown <- setdiff(columns, supported)
+  if (length(unknown)) stop("No drainage raster source for model predictor(s): ", paste(unknown, collapse = ", "))
+  setNames(lapply(columns, function(nm) if (is.character(labels[[nm]])) labels[[nm]]), columns)
+}
+
+#' Check that a drainage predictor's values match its fitted model column
+#' @param x Validated single-layer SpatRaster on the prediction grid.
+#' @param name Model column name used in error messages.
+#' @param labels Expected character labels, or NULL for a numeric predictor.
+#' @return The predictor raster, with unused unrecognized category labels removed
+#'   locally. Missing cells remain missing; infinite values and unknown observed
+#'   labels are rejected. Does not modify the source raster.
+validateDrainagePredictor <- function(x, name, labels) {
+  if (is.null(labels)) {
+    # A range checks for infinities without loading all cells into an R vector.
+    if (is.factor(x)) stop("Drainage predictor '", name, "' must be numeric, not categorical.")
+    if (any(is.infinite(as.matrix(terra::global(x, "range", na.rm = TRUE))))) {
+      stop("Drainage predictor '", name, "' contains infinite values.")
+    }
+  } else {
+    if (!is.factor(x)) stop("Drainage predictor '", name, "' requires categorical labels.")
+    # Check observed IDs so unused legend entries do not invalidate a map.
+    legend <- terra::levels(x)[[1]]
+    accepted <- legend[[2]] %in% labels
+    observed <- terra::freq(x * 1, digits = 12)$value
+    bad <- setdiff(observed, legend[[1]][accepted])
+    if (length(bad)) {
+      badLabels <- legend[[2]][match(bad, legend[[1]])]
+      stop("Drainage predictor '", name, "' has unknown categories: ",
+           paste(ifelse(is.na(badLabels), bad, badLabels), collapse = ", "))
+    }
+    if (any(!accepted) && any(accepted)) levels(x) <- legend[accepted, , drop = FALSE]
+  }
+  x
 }
 
 #' Validate a prediction worker count
