@@ -211,7 +211,7 @@ testthat::test_that("forest normalization always restores six canonical labels",
     out <- e$canonicalDrainageForest(r)
     testthat::expect_equal(as.vector(terra::values(out)), c(6, 4, 1, NA))
     testthat::expect_equal(
-      levels(out)[[1]]$class,
+      terra::levels(out)[[1]]$class,
       c("deci", "mixed", "conimix", "jackpine", "larch", "spruce")
     )
     testthat::expect_identical(names(out), "standtype")
@@ -308,7 +308,7 @@ testthat::test_that("single-process prediction preserves canonical schema and mi
     testthat::expect_equal(as.vector(terra::values(out)), c(1, 2, 2, NA))
     testthat::expect_identical(names(out), "drainage")
     testthat::expect_equal(
-      levels(out)[[1]]$class,
+      terra::levels(out)[[1]]$class,
       c("poorly.drained", "well.drained")
     )
     testthat::expect_identical(names(sim$TWIMap), "incoming_TWIMap")
