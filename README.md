@@ -84,8 +84,12 @@ For all three local modes, the source must already exist at `cachePath/mrdem-30-
 
 Set, for example, `params$WB_VegBasedDrainage$MRDEMMode <- "localTrusted"`. This parameter replaces `MRDEMPurge`, `MRDEMLocalOnly`, `MRDEMImmutableSource` and `MRDEMReverify`; remove those old settings from run configurations. Internally, `refresh` requests `prepInputs()` purge 7 and `reuse` uses purge 0. Local modes prohibit remote access to the DEM—not downloads of other inputs.
 
-The selected mode is validated during input setup, but source access and verification happen only when `MRDEMMap` is not supplied and at least one of `TWIMap`, `DownslopeDistMap`, or `AspectMap` is missing. If all three derivatives are supplied, no DEM preparation or checksum verification is performed—even with `localVerify`. Currently, supplying `MRDEMMap` alone while requesting a missing derivative can fail because the DEM file path used by derivative generation is only defined in the preparation branch; supply the derivatives too or let the module prepare MRDEM. These modes do not change the terrain-processing methods or establish the scientific accuracy of the resulting predictors.
+The selected mode is validated during input setup, but its source acquisition and registration checks apply only when the `MRDEMMap` input variable is absent and at least one terrain derivative is missing. If all three derivatives are supplied, no DEM preparation or checksum verification is performed—even with `localVerify`.
 
+When `MRDEMMap` is supplied and a derivative is missing, the module writes a candidate GeoTIFF and computes its SHA-256 checksum. It retains one copy at `cachePath/suppliedMRDEM/<checksum>/dem.tif` and removes the temporary candidate. Terrain outputs for that DEM are stored in the same checksum-specific directory, and `reproducible::Cache()` uses the checksum and stable paths for derivative reuse. Changing elevations changes the checksum and invalidates derivative reuse without overwriting outputs for the previous DEM. Even on a derivative cache hit, staging still writes and checks the candidate. This is separate from the `MRDEMMode` parameter and does not download, register, modify, or reproject the supplied DEM. Use a DEM whose coverage, grid and units are suitable for terrain processing.
+
+
+**In brief:** If you supply all three terrain maps, the module leaves the DEM alone. If a map is missing, it uses your DEM if you supplied one; otherwise, it gets MRDEM according to the `MRDEMMode` parameter. With a supplied DEM, the module reuses cached terrain maps when the DEM is unchanged and recalculates the missing maps when it changes.
 
 ### Expected Module Inputs
 

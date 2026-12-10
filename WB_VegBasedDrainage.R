@@ -194,6 +194,11 @@ reComputeDrainageMap <- function(sim) {
   return(invisible(sim))
 }
 
+#' Prepare and validate the inputs for drainage prediction and optional training
+#' @param sim SpaDES simulation state containing any supplied inputs.
+#' @return Updated simulation state with the prepared predictors and any fitted model.
+#' @details Missing inputs may require downloads, cache writes, and WhiteboxTools.
+#'   A supplied DEM bypasses MRDEM acquisition and is staged only if needed.
 .inputObjects <- function(sim) {
   demPolicy <- resolveMRDEMMode(P(sim)$MRDEMMode)
   userTags <- c(currentModule(sim), "function:.inputObjects") 
@@ -275,10 +280,16 @@ reComputeDrainageMap <- function(sim) {
   # Download and postProcess the Medium Resolution Digital Elevation Model (MRDEM)
   # for Canada if required
   ##############################################################################
-  if(!suppliedElsewhere("MRDEMMap", sim) && ( 
-     !suppliedElsewhere("TWIMap", sim) || 
-     !suppliedElsewhere("DownslopeDistMap", sim) || 
-     !suppliedElsewhere("AspectMap", sim))){
+  terrainMaps <- c("TWIMap", "DownslopeDistMap", "AspectMap")
+  missingTerrain <- terrainMaps[!vapply(terrainMaps, suppliedElsewhere, logical(1), sim = sim)]
+  suppliedDEM <- suppliedElsewhere("MRDEMMap", sim)
+  if (length(missingTerrain) && suppliedDEM) {
+    # Use stable, DEM-specific paths for both Whitebox inputs and outputs.
+    staged <- stageSuppliedDrainageDEM(sim$MRDEMMap, getPaths()$cachePath, missingTerrain)
+    plotAndPixelGroupAreaDemPath <- staged$path
+    terrainCacheInput <- staged$checksum
+    terrainOutputDir <- dirname(staged$path)
+  } else if (length(missingTerrain)) {
     
     message("##############################################################################")   
     message("MRDEMMap not supplied.")   
@@ -365,22 +376,24 @@ reComputeDrainageMap <- function(sim) {
         overwrite = TRUE
       )
     }
+    terrainCacheInput <- sim$MRDEMMap
+    terrainOutputDir <- getPaths()$cachePath
   }
-  
+
   ##############################################################################
   # Generate a TWI map from the MRDEM if it is not supplied
   ##############################################################################
-  if(!suppliedElsewhere("TWIMap", sim)){
+  if ("TWIMap" %in% missingTerrain) {
     message("##############################################################################")   
     message("TWIMap not supplied.")   
     sim$TWIMap <- Cache(
       generateTWIMap(
-        dem = sim$MRDEMMap,
+        dem = terrainCacheInput,
         dem_path = plotAndPixelGroupAreaDemPath,
-        dem_filled_path = file.path(getPaths()$cachePath, "plotAndPixelGroupAreaDem_filled.tif"),
-        slope_path = file.path(getPaths()$cachePath, "plotAndPixelGroupAreaDem_slope.tif"),
-        flow_acc_path = file.path(getPaths()$cachePath, "plotAndPixelGroupAreaDem_flowAccum.tif"),
-        final_twi_path = file.path(getPaths()$cachePath, "plotAndPixelGroupAreaDem_TWI.tif"),
+        dem_filled_path = file.path(terrainOutputDir, "plotAndPixelGroupAreaDem_filled.tif"),
+        slope_path = file.path(terrainOutputDir, "plotAndPixelGroupAreaDem_slope.tif"),
+        flow_acc_path = file.path(terrainOutputDir, "plotAndPixelGroupAreaDem_flowAccum.tif"),
+        final_twi_path = file.path(terrainOutputDir, "plotAndPixelGroupAreaDem_TWI.tif"),
         cachePath = getPaths()$cache,
         userTags = userTags
       ),
@@ -392,17 +405,17 @@ reComputeDrainageMap <- function(sim) {
   ##############################################################################
   # Generate a downslope distance to water map from the MRDEM if it is not supplied
   ##############################################################################
-  if(!suppliedElsewhere("DownslopeDistMap", sim)){
+  if ("DownslopeDistMap" %in% missingTerrain) {
     message("##############################################################################")   
     message("DownslopeDistMap not supplied.")
     sim$DownslopeDistMap <- Cache(
       generateDownslopeDistMap(
-        dem = sim$MRDEMMap,
+        dem = terrainCacheInput,
         dem_path = plotAndPixelGroupAreaDemPath,
-        dem_breach_filled_path = file.path(getPaths()$cachePath, "plotAndPixelGroupAreaDem_breachFilledDep.tif"),
-        bf_flow_acc_path = file.path(getPaths()$cachePath, "plotAndPixelGroupAreaDem_breachFilledFlowAccum.tif"),
-        streams_path = file.path(getPaths()$cachePath, "plotAndPixelGroupAreaDem_streams.tif"),
-        downslope_dist_path = file.path(getPaths()$cachePath, "plotAndPixelGroupAreaDem_downslopeDist.tif"),
+        dem_breach_filled_path = file.path(terrainOutputDir, "plotAndPixelGroupAreaDem_breachFilledDep.tif"),
+        bf_flow_acc_path = file.path(terrainOutputDir, "plotAndPixelGroupAreaDem_breachFilledFlowAccum.tif"),
+        streams_path = file.path(terrainOutputDir, "plotAndPixelGroupAreaDem_streams.tif"),
+        downslope_dist_path = file.path(terrainOutputDir, "plotAndPixelGroupAreaDem_downslopeDist.tif"),
         cachePath = getPaths()$cache,
         userTags = userTags
       ),
@@ -414,14 +427,14 @@ reComputeDrainageMap <- function(sim) {
   ##############################################################################
   # Generate an aspect map from the MRDEM if it is not supplied
   ##############################################################################
-  if(!suppliedElsewhere("AspectMap", sim)){
+  if ("AspectMap" %in% missingTerrain) {
     message("##############################################################################")   
     message("AspectMap not supplied.")   
     message("Computing AspectMap from MRDEMMap...")
-    aspect_path <- file.path(getPaths()$cachePath, "plotAndPixelGroupAreaDem_aspect.tif")
+    aspect_path <- file.path(terrainOutputDir, "plotAndPixelGroupAreaDem_aspect.tif")
     sim$AspectMap <- Cache(
       cacheableWhiteboxFct,
-      cacheable_input = sim$MRDEMMap,
+      cacheable_input = terrainCacheInput,
       fun_name = "wbt_aspect",
       dem = plotAndPixelGroupAreaDemPath,
       output = aspect_path,

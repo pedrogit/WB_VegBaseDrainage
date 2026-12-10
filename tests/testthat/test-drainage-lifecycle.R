@@ -87,6 +87,83 @@ testthat::test_that("standalone supplied model needs neither plots nor downloads
   )
 })
 
+testthat::test_that("missing aspect uses the supplied DEM without acquiring MRDEM", {
+  e <- drainageTestEnv()
+  cache <- withr::local_tempdir(tmpdir = Sys.getenv("WB_DRAINAGE_TEST_SCRATCH", unset = tempdir()))
+  e$getPaths <- function() list(cachePath = cache, cache = cache)
+  e$P <- function(sim) list(MRDEMMode = "localVerify")
+  e$prepInputs <- e$fingerprintLocalDEM <- e$generateTWIMap <- e$generateDownslopeDistMap <- function(...) {
+    stop("unexpected acquisition, verification, or derivative generation")
+  }
+  sim <- drainageTestInputs(e)
+  sim$MRDEMMap <- terra::setValues(sim$AspectMap, c(300.125, 270, 250, NA))
+  sim$AspectMap <- NULL
+  calls <- 0L
+  stagedPath <- NULL
+  e$Cache <- function(fun, cacheable_input, fun_name, dem, output, ...) {
+    calls <<- calls + 1L
+    stagedPath <<- dem
+    testthat::expect_identical(fun_name, "wbt_aspect")
+    testthat::expect_true(file.exists(dem))
+    disk <- terra::rast(dem)
+    testthat::expect_true(terra::compareGeom(disk, sim$MRDEMMap))
+    testthat::expect_equal(as.numeric(terra::values(disk)), c(300.125, 270, 250, NaN))
+    testthat::expect_identical(cacheable_input, digest::digest(file = dem, algo = "sha256"))
+    terra::writeRaster(terra::init(disk, 135), output)
+  }
+
+  out <- e$.inputObjects(sim)
+  testthat::expect_identical(calls, 1L)
+  testthat::expect_true(file.exists(stagedPath))
+  testthat::expect_identical(out$MRDEMMap, sim$MRDEMMap)
+  testthat::expect_identical(out$TWIMap, sim$TWIMap)
+  testthat::expect_identical(out$DownslopeDistMap, sim$DownslopeDistMap)
+  testthat::expect_identical(names(out$AspectMap), "aspect")
+  testthat::expect_equal(as.numeric(terra::values(out$AspectMap)), rep(135, 4))
+})
+
+testthat::test_that("supplied DEM derivatives hit Cache until elevations change", {
+  testthat::skip_if_not_installed("reproducible")
+  e <- drainageTestEnv()
+  cache <- withr::local_tempdir(tmpdir = Sys.getenv("WB_DRAINAGE_TEST_SCRATCH", unset = tempdir()))
+  e$getPaths <- function() list(cachePath = cache, cache = cache)
+  e$Cache <- reproducible::Cache
+  e$rast <- terra::rast
+  paths <- character()
+  # Stand in for the external executable, but use the real Cache and raster IO.
+  e$wbt_aspect <- function(dem, output) {
+    paths <<- c(paths, dem)
+    terra::writeRaster(terra::rast(dem) * 2, output, overwrite = TRUE)
+  }
+  sim <- drainageTestInputs(e)
+  sim$MRDEMMap <- terra::setValues(sim$AspectMap, c(300, 270, 250, NA))
+  sim$AspectMap <- NULL
+
+  first <- e$.inputObjects(sim)
+  second <- e$.inputObjects(sim)
+  testthat::expect_length(paths, 1)
+  testthat::expect_equal(terra::values(second$AspectMap), terra::values(first$AspectMap))
+  sim$MRDEMMap <- terra::setValues(sim$MRDEMMap, c(301, 270, 250, NA))
+  changed <- e$.inputObjects(sim)
+  testthat::expect_length(paths, 2)
+  testthat::expect_false(identical(paths[1], paths[2]))
+  testthat::expect_equal(as.numeric(terra::values(changed$AspectMap))[1], 602)
+  testthat::expect_equal(as.numeric(terra::values(first$AspectMap))[1], 600)
+})
+
+testthat::test_that("unusable supplied DEM identifies missing derivatives and is skipped when none are missing", {
+  e <- drainageTestEnv()
+  cache <- withr::local_tempdir(tmpdir = Sys.getenv("WB_DRAINAGE_TEST_SCRATCH", unset = tempdir()))
+  e$getPaths <- function() list(cachePath = cache, cache = cache)
+  e$Cache <- function(...) stop("unexpected preparation")
+  sim <- drainageTestInputs(e)
+  sim$MRDEMMap <- terra::init(sim$AspectMap, NA_real_)
+  testthat::expect_identical(e$.inputObjects(sim)$MRDEMMap, sim$MRDEMMap)
+  testthat::expect_length(list.files(cache), 0)
+  sim$TWIMap <- sim$AspectMap <- NULL
+  testthat::expect_error(e$.inputObjects(sim), "MRDEMMap.*TWIMap, AspectMap.*finite elevation")
+})
+
 testthat::test_that("initialization grids are declared without losing the classifier dependency", {
   e <- drainageTestEnv()
   metadata <- NULL

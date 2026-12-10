@@ -308,6 +308,52 @@ validateDrainageRaster <- function(x, name) {
   invisible(x)
 }
 
+#' Stage supplied elevations for WhiteboxTools without changing their grid
+#' @param dem Single-layer elevation SpatRaster with finite values or NA.
+#'   The caller must supply suitable horizontal and elevation units and coverage.
+#' @param cachePath Module cache directory. Creates a subdirectory for each
+#'   distinct staged GeoTIFF, addressed by its SHA-256 checksum.
+#' @param missingTerrain Character vector of terrain inputs to generate.
+#' @return List with the stable GeoTIFF `path` and its `checksum`. Writes a
+#'   temporary double-precision copy to compute the checksum, then retains one
+#'   copy per distinct file in the cache. Does not modify, acquire or reproject DEMs.
+stageSuppliedDrainageDEM <- function(dem, cachePath, missingTerrain) {
+  tryCatch({
+    # Check the layer and elevations without pulling all cells into an R vector.
+    validateDrainageRaster(dem, "MRDEMMap")
+    if (terra::hasValues(dem)) {
+      bounds <- terra::global(dem, "range", na.rm = TRUE)
+    } else {
+      bounds <- NA_real_
+    }
+    if (!all(is.finite(as.matrix(bounds)))) {
+      stop("Supply finite elevation values (NA is allowed for missing cells).")
+    }
+    # Hash the complete working GeoTIFF, including elevations and grid metadata.
+    root <- file.path(cachePath, "suppliedMRDEM")
+    dir.create(root, recursive = TRUE, showWarnings = FALSE)
+    candidate <- tempfile("staging-", tmpdir = root, fileext = ".tif")
+    on.exit(unlink(c(candidate, paste0(candidate, ".aux.xml"))), add = TRUE)
+    terra::writeRaster(dem, candidate, datatype = "FLT8S")
+    checksum <- digest::digest(file = candidate, algo = "sha256")
+    folder <- file.path(root, checksum)
+    dir.create(folder, showWarnings = FALSE)
+    path <- file.path(folder, "dem.tif")
+
+    # Publish a finished file or reuse the already staged copy without rewriting it.
+    if (!file.exists(path) && !file.rename(candidate, path) && !file.exists(path)) {
+      stop("Could not stage the DEM at ", path, ".")
+    }
+    if (!identical(digest::digest(file = path, algo = "sha256"), checksum)) {
+      stop("The cached DEM checksum does not match at ", path, ".")
+    }
+    list(path = path, checksum = checksum)
+  }, error = function(e) {
+    stop("Cannot use supplied MRDEMMap to generate ", paste(missingTerrain, collapse = ", "),
+         ": ", conditionMessage(e), call. = FALSE)
+  })
+}
+
 #' Remove drainage information from forest classes
 #'
 #' @param x Single-layer SpatRaster with only forest codes 1--7 or NA.
@@ -517,7 +563,8 @@ cacheableWhiteboxFct <- function(fun_name, ...) {
 ##############################################################################
 #' Generate a topographic wetness index raster
 #'
-#' @param dem DEM SpatRaster used as a cache dependency; must match `dem_path`.
+#' @param dem DEM SpatRaster or staged file checksum used as a cache dependency;
+#'   must describe `dem_path`.
 #' @param dem_path Source elevation raster path, with horizontal and vertical
 #'   units appropriate for slope calculation using zfactor = 1.
 #' @param dem_filled_path Output path for the depression-filled DEM.
@@ -606,7 +653,8 @@ generateTWIMap <- function(
 ##############################################################################
 #' Generate downslope distance to DEM-derived streams
 #'
-#' @param dem DEM SpatRaster used as a cache dependency; must match `dem_path`.
+#' @param dem DEM SpatRaster or staged file checksum used as a cache dependency;
+#'   must describe `dem_path`.
 #' @param dem_path Source elevation raster path.
 #' @param dem_breach_filled_path Output path for the breached DEM.
 #' @param bf_flow_acc_path Output path for flow accumulation in cell counts.
