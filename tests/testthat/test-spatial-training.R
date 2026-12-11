@@ -78,10 +78,29 @@ testthat::test_that("a real fit records spatial scores on plots excluded from tu
     x = rep(seq(1000, 301000, 50000), each = 8), y = rep(c(1000, 51000), 28),
     drainage = rep(c("poorly-drained", "well-drained"), 28), extra = seq_len(56)),
     geom = c("x", "y"), crs = terra::crs(r))
-  withr::local_seed(1990)
-  invisible(utils::capture.output(model <- suppressMessages(
-    e$fit_WB_VegBasedDrainageModel(points, list(twi = r, aspect = 2 * r)))))
+  fit <- function() {
+    invisible(utils::capture.output(model <- suppressMessages(
+      e$fit_WB_VegBasedDrainageModel(points, list(twi = r, aspect = 2 * r)))))
+    model
+  }
+  withr::local_seed(21, .rng_kind = "L'Ecuyer-CMRG", .rng_normal_kind = "Inversion")
+  expectedDraws <- stats::runif(3)
+  set.seed(21)
+  callerSeed <- .Random.seed
+  callerKind <- RNGkind()
+  model <- fit()
+  testthat::expect_identical(.Random.seed, callerSeed)
+  testthat::expect_identical(RNGkind(), callerKind)
+  testthat::expect_identical(stats::runif(3), expectedDraws)
+
+  set.seed(74, kind = "Mersenne-Twister")
+  repeated <- fit()
   record <- attr(model, "drainageProvenance")
+  repeatedRecord <- attr(repeated, "drainageProvenance")
+  testthat::expect_identical(record$training$rngKind, c("Mersenne-Twister", "Inversion", "Rejection"))
+  testthat::expect_identical(record$validation, repeatedRecord$validation)
+  testthat::expect_identical(model$control$index, repeated$control$index)
+  testthat::expect_identical(model$finalModel$forest, repeated$finalModel$forest)
   testthat::expect_identical(record$validation$split, "spatial block holdout")
   testthat::expect_null(record$validation$fallbackReason)
   testthat::expect_null(record$validation$tuningFallbackReason)
@@ -94,4 +113,19 @@ testthat::test_that("a real fit records spatial scores on plots excluded from tu
   for (idx in model$control$index) {
     testthat::expect_length(intersect(training$block[idx], training$block[-idx]), 0)
   }
+
+  e$Cache <- function(...) {
+    stats::runif(1)
+    stop("Intentional fitting error")
+  }
+  set.seed(85, kind = "L'Ecuyer-CMRG")
+  callerSeed <- .Random.seed
+  callerKind <- RNGkind()
+  testthat::expect_error(fit(), "Intentional fitting error")
+  testthat::expect_identical(.Random.seed, callerSeed)
+  testthat::expect_identical(RNGkind(), callerKind)
+
+  rm(".Random.seed", envir = .GlobalEnv)
+  testthat::expect_error(fit(), "Intentional fitting error")
+  testthat::expect_false(exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE))
 })

@@ -1687,9 +1687,12 @@ drainageTuningFolds <- function(block, response) {
 #'   raster predictors and an optional supplied stand type enter the formula.
 #' @details Excludes incomplete plots, holds out geographic blocks where feasible,
 #'   and tunes using grouped folds when feasible. Records any random fallback.
-#'   Uses down-sampling, class probabilities, and tuneLength = 10. Resets the global random seed to
-#'   1990 for splitting and again for training, updates the model cache, and
-#'   prints the model, test-set confusion matrix, and variable importance.
+#'   Uses down-sampling, class probabilities, and tuneLength = 10. Seeds the
+#'   split, folds, and fit separately with 1990 and fixed R RNG kinds. Restores
+#'   the caller's RNG kinds and `.Random.seed` (including its absence) on exit.
+#'   R's Box-Muller generator can have a cached normal draw outside that seed.
+#'   Updates the model cache and prints the model, held-out confusion matrix,
+#'   and variable importance.
 #'   Removed rows trigger writing/overwriting `plotPointsRemoved.shp` under
 #'   `getPaths()$output`. Requires that path helper and caret/reproducible/terra
 #'   helpers on the search path. Metrics describe the tested plots and areas only.
@@ -1699,6 +1702,18 @@ fit_WB_VegBasedDrainageModel <- function(
   pixelDist = 0,
   blockKm = 50
 ) {
+  # Restore the caller's seed and RNG settings even if fitting fails.
+  callerSeed <- get0(".Random.seed", envir = .GlobalEnv, inherits = FALSE)
+  callerKind <- RNGkind()
+  on.exit({
+    if (!identical(RNGkind(), callerKind)) do.call(RNGkind, as.list(callerKind))
+    if (!is.null(callerSeed)) {
+      assign(".Random.seed", callerSeed, envir = .GlobalEnv)
+    } else if (exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE)) {
+      rm(".Random.seed", envir = .GlobalEnv)
+    }
+  }, add = TRUE)
+
   # Attach raster predictors to the observed drainage plots.
   nbPlotPoints <- nrow(plotPoints)
   plotChecksum <- digest::digest(
@@ -1740,8 +1755,8 @@ fit_WB_VegBasedDrainageModel <- function(
 
   # Keep geographic test blocks out of tuning and model fitting.
   seed <- 1990L
+  set.seed(seed, kind = "Mersenne-Twister", normal.kind = "Inversion", sample.kind = "Rejection")
   rngKind <- RNGkind()
-  set.seed(seed)
   split <- drainageValidationSplit(plotPoints[keeps, ], modelData$drainage, blockKm)
   splitMethod <- if (is.null(split$fallback)) "spatial block holdout" else "random stratified (not spatial)"
   if (!is.null(split$fallback)) message("Spatial holdout unavailable; using a random split. ", split$fallback)
