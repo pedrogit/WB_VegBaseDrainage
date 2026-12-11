@@ -484,6 +484,7 @@ reComputeDrainageMap <- function(sim) {
       cachePath = getPaths()$cache,
       userTags = c(userTags,  "plotAndPixelGroupAreaDem_TWI.tif")
     )
+    whiteboxRasterSource(sim$TWIMap, "wbt_wetness_index", plotAndPixelGroupAreaDemPath)
   }
   
   ##############################################################################
@@ -506,6 +507,7 @@ reComputeDrainageMap <- function(sim) {
       cachePath = getPaths()$cache,
       userTags = c(userTags, "plotAndPixelGroupAreaDem_downslopeDist.tif")
     )
+    whiteboxRasterSource(sim$DownslopeDistMap, "wbt_downslope_distance_to_stream", plotAndPixelGroupAreaDemPath)
   }
   
   ##############################################################################
@@ -525,6 +527,7 @@ reComputeDrainageMap <- function(sim) {
       cachePath = getPaths()$cache,
       userTags = c(userTags, "plotAndPixelGroupAreaDem_aspect.tif")
     )
+    whiteboxRasterSource(sim$AspectMap, "wbt_aspect", plotAndPixelGroupAreaDemPath)
     names(sim$AspectMap) <- "aspect"
   }
   

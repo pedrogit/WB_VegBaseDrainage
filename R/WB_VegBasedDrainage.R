@@ -743,20 +743,77 @@ getAndcleanPlotData <- function(plotFile, crs) {
 #' @param ... Named tool arguments including `output` (a raster path).
 #'   Optional `cacheable_input` is removed before invoking the tool and serves
 #'   only as a dependency for an enclosing Cache call.
-#' @return SpatRaster opened from `output`; ignores the tool's return value.
-#' @details Runs an external tool and writes its outputs. Requires a working
-#'   WhiteboxTools installation and `rast()` on the search path. This wrapper
-#'   does not cache by itself; tool and raster-opening errors propagate.
+#' @return Single-layer SpatRaster opened from the newly generated `output`.
+#' @details Stages output beside its destination and publishes it only after
+#'   validating it. A failed operation does not accept or replace an old output.
+#'   Uses WhiteboxTools; this wrapper does not cache by itself.
 cacheableWhiteboxFct <- function(fun_name, ...) {
-  # Keep the cache dependency out of the arguments sent to Whitebox.
+  # Require the tool to produce a fresh file, even when the destination exists.
   dots <- list(...)
   dots["cacheable_input"] <- NULL
-  # output <- dots$output
-  # dots["output"] <- NULL
-  # do.call(fun_name, output = output, dots)
-  # Run the tool, then return its file as a raster for downstream processing.
-  do.call(fun_name, dots)
-  return(rast(dots$output))
+  output <- dots$output
+  if (!is.character(output) || length(output) != 1L || is.na(output) || !nzchar(output)) {
+    stop("Whitebox requires a single output raster path.")
+  }
+  stage <- tempfile("whitebox-", tmpdir = dirname(output))
+  if (!dir.create(stage)) stop("Cannot stage Whitebox output: ", output)
+  on.exit(unlink(stage, recursive = TRUE), add = TRUE)
+  dots$output <- file.path(stage, basename(output))
+  tool <- if (is.character(fun_name)) fun_name else "Whitebox operation"
+  status <- do.call(fun_name, dots)
+  if (any(grepl("[did not run]", as.character(status), fixed = TRUE)) ||
+      identical(status, FALSE) || (is.numeric(status) && length(status) == 1L &&
+                                    (is.na(status) || status != 0))) {
+    stop(tool, " failed for ", output, ": ", paste(status, collapse = " "))
+  }
+  reference <- unlist(dots[c("dem", "input", "sca", "slope", "flow_accum", "streams")], use.names = FALSE)
+  whiteboxRasterFile(dots$output, tool, reference = reference[1L], label = output)
+
+  # Preserve an existing destination until the staged result has been checked.
+  backup <- tempfile("previous-", tmpdir = stage, fileext = ".tif")
+  hadOutput <- file.exists(output)
+  if (hadOutput && !file.rename(output, backup)) stop("Cannot back up Whitebox output: ", output)
+  if (!file.rename(dots$output, output)) {
+    if (hadOutput && !file.rename(backup, output)) {
+      on.exit(NULL)
+      stop("Cannot publish Whitebox output: ", output, "; previous file preserved at ", backup)
+    }
+    stop("Cannot publish Whitebox output: ", output)
+  }
+  terra::rast(output)
+}
+
+#' Validate a disk-backed Whitebox raster without scanning its values
+#' @param path Single local raster path in the cache or staging directory.
+#' @param tool Character operation label for errors.
+#' @param reference Optional single input raster path whose grid must match;
+#'   `NA` or `NULL` skips the comparison.
+#' @param label Character output name shown in errors; defaults to `path`.
+#' @return The verified source path. Stops on missing, empty, unreadable,
+#'   multilayer or grid-incompatible output. Does not write files.
+whiteboxRasterFile <- function(path, tool, reference = NULL, label = path) {
+  # Check the on-disk source so a cached raster handle alone is not sufficient.
+  fail <- function(reason) stop(tool, ": ", reason, " raster output ", label, call. = FALSE)
+  if (length(path) != 1L || is.na(path) || !file.exists(path)) fail("missing")
+  size <- file.size(path)
+  if (is.na(size) || size <= 0) fail("empty")
+  r <- tryCatch(suppressWarnings(terra::rast(path)), error = function(e) fail("unreadable"))
+  if (terra::nlyr(r) != 1L) fail("expected single-layer")
+  if (length(reference) && !is.na(reference) &&
+      !terra::compareGeom(r, terra::rast(reference), stopOnError = FALSE)) fail("incompatible grid for")
+  path
+}
+
+#' Resolve and check the raster file returned by a Whitebox cache call
+#' @param raster Single-layer disk-backed SpatRaster returned by Cache.
+#' @param tool Character operation label for errors.
+#' @param reference Single DEM or upstream raster path defining the grid.
+#' @return Verified source path (which may differ from the requested output).
+#'   Stops if the cached file is missing, unreadable or on the wrong grid.
+#'   Does not write files or restore cache entries.
+whiteboxRasterSource <- function(raster, tool, reference) {
+  # Downstream tools must read the cached result, not an old destination file.
+  whiteboxRasterFile(terra::sources(raster), tool, reference)
 }
 
 ##############################################################################
@@ -800,6 +857,7 @@ generateTWIMap <- function(
     cachePath = cachePath,
     userTags = c(userTags, "plotAndPixelGroupAreaDem_filled.tif")
   )
+  dem_filled_path <- whiteboxRasterSource(dep, "wbt_fill_depressions", dem_path)
 
   message(
     "------------------------------------------------------------------------------"
@@ -816,6 +874,7 @@ generateTWIMap <- function(
     cachePath = cachePath,
     userTags = c(userTags, "plotAndPixelGroupAreaDem_slope.tif")
   )
+  slope_path <- whiteboxRasterSource(slope, "wbt_slope", dem_filled_path)
 
   message(
     "------------------------------------------------------------------------------"
@@ -832,6 +891,7 @@ generateTWIMap <- function(
     cachePath = cachePath,
     userTags = c(userTags, "plotAndPixelGroupAreaDem_flowAccum.tif")
   )
+  flow_acc_path <- whiteboxRasterSource(flow, "wbt_d8_flow_accumulation", dem_filled_path)
 
   message(
     "------------------------------------------------------------------------------"
@@ -893,6 +953,7 @@ generateDownslopeDistMap <- function(
     cachePath = cachePath,
     userTags = c(userTags, "plotAndPixelGroupAreaDem_breachFilledDep.tif")
   )
+  dem_breach_filled_path <- whiteboxRasterSource(breach_dep, "wbt_breach_depressions_least_cost", dem_path)
 
   message(
     "------------------------------------------------------------------------------"
@@ -911,6 +972,7 @@ generateDownslopeDistMap <- function(
     cachePath = cachePath,
     userTags = c(userTags, "plotAndPixelGroupAreaDem_breachFilledFlowAccum.tif")
   )
+  bf_flow_acc_path <- whiteboxRasterSource(flow, "wbt_d8_flow_accumulation", dem_breach_filled_path)
 
   message(
     "------------------------------------------------------------------------------"
@@ -927,6 +989,7 @@ generateDownslopeDistMap <- function(
     cachePath = cachePath,
     userTags = c(userTags, "plotAndPixelGroupAreaDem_streams.tif")
   )
+  streams_path <- whiteboxRasterSource(streams, "wbt_extract_streams", bf_flow_acc_path)
 
   message(
     "------------------------------------------------------------------------------"

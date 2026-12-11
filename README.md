@@ -183,6 +183,8 @@ Missing soil layers are prepared from AAFC/CANSIS provincial 0–5 cm, 100 m soi
 
 ### Module Outputs
 
+**Whitebox terrain outputs.** Each tool must produce a fresh, readable single-layer raster on the input grid. A failed operation does not accept or replace a previous raster at the requested destination. Downstream Whitebox stages use the verified source returned by the cache, which can differ from the requested destination. If that source is missing, unreadable, or on the wrong grid, the module stops; restore it or use a new cache directory to regenerate terrain. These checks do not scan every raster value or verify a checksum on every cache hit. Supplied terrain rasters still bypass Whitebox preparation.
+
 | Output Object | Class | Description |
 | --- | --- | --- |
 | `WB_VegBasedDrainageMap` | `SpatRast` | Raster map classified into `2` drainage classes (`1` = poorly-drained, `2` = well-drained). |
