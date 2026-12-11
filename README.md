@@ -1,46 +1,46 @@
-# WB_VegBasedDrainage
+# `WB_VegBasedDrainage`
 
 ## Introduction
 
-WB_VegBasedDrainage is a [SpaDES](https://spades.predictiveecology.org/) module complementing the [LandR](https://landr-manual.predictiveecology.org/) ecosystem of modules for forest biomass and succession simulation. It is part of an ensemble of modules that provide to LandR the statistical prediction of terrestrial lichen biomass from stand type, time-since fire, and terrestrial ecoprovince.
+`WB_VegBasedDrainage` is a [SpaDES](https://spades.predictiveecology.org/) module complementing the [`LandR`](https://landr-manual.predictiveecology.org/) ecosystem of modules for forest biomass and succession simulation. It is part of an ensemble of modules that provide to `LandR` the statistical prediction of terrestrial lichen biomass from stand type, time-since fire, and terrestrial ecoprovince.
 
 These modules are an implementatiom of [Greuel and Degré-Timmons et al (2021)](https://esajournals-onlinelibrary-wiley-com.acces.bibl.ulaval.ca/doi/full/10.1002/ecs2.3481), developed to support lichen biomass modelling for woodland caribou conservation in the Northwest Territories. The geographical area wherein the model may reasonably be applied should be assessed from Figure 2 of the cited paper. 
 
 The components of the module ensemble are:
 
-- [WB_HartJohnstoneForestClasses](https://github.com/pedrogit/WB_HartJohnstoneForestClasses) - Generates a map classifying LandR forested pixels to 6 (or 7) classes.
-- [WB_VegBasedDrainage](https://github.com/pedrogit/WB_VegBasedDrainage) - This module. Generates a map of two drainage classes.
-- [WB_NonForestedVegClasses](https://github.com/pedrogit/WB_NonForestedVegClasses) - Generates a map of land cover classes for areas LandR considers to be non-forested.
-- [WB_LichenBiomass](https://github.com/pedrogit/WB_LichenBiomass) - Generates a wall-to-wall map of predicted lichen biomass density for forested and non-forested pixels.
+- [`WB_HartJohnstoneForestClasses`](https://github.com/pedrogit/WB_HartJohnstoneForestClasses) - Generates a map classifying `LandR` forested pixels to 6 (or 7) classes.
+- [`WB_VegBasedDrainage`](https://github.com/pedrogit/WB_VegBasedDrainage) - This module. Generates a map of two drainage classes.
+- [`WB_NonForestedVegClasses`](https://github.com/pedrogit/WB_NonForestedVegClasses) - Generates a map of land cover classes for areas `LandR` considers to be non-forested.
+- [`WB_LichenBiomass`](https://github.com/pedrogit/WB_LichenBiomass) - Generates a wall-to-wall map of predicted lichen biomass density for forested and non-forested pixels.
 
 These modules are derived from extensive empirical research in the northwest boreal of North America, as described in [Greuel and Degré-Timmons et al (2021)](https://esajournals-onlinelibrary-wiley-com.acces.bibl.ulaval.ca/doi/full/10.1002/ecs2.3481), Casheiro-Guilhem et. al (in prep.) and foundational papers by [Hart and Johnstone et al. (2018)](https://onlinelibrary.wiley.com/doi/abs/10.1111/gcb.14550).
 
-## WB_VegBasedDrainage Module Overview
+## `WB_VegBasedDrainage` Module Overview
 
-At each simulation step, WB_VegBasedDrainage creates a binary SpatRaster of drainage class for pixels that, according to LandR, are forested. The two drainage classes are:
+At each simulation step, `WB_VegBasedDrainage` creates a binary `SpatRaster` of drainage class for pixels that, according to `LandR`, are forested. The two drainage classes are:
 
 | Class Code | Description |
 |-----------|-------------|
-| 1 | Poorly-drained |
-| 2 | Well-drained |
-| NA | Non-forested or missing predictor values |
+| `1` | Poorly-drained |
+| `2` | Well-drained |
+| `NA` | Non-forested or missing predictor values |
 
 
-The purpose of the WB_VegBasedDrainage module is to refine the vegetation classes produced by the WB_HartJohnstoneForestClasses module by considering drainage class. Among the broad forest stand classes produced by that module, only spruce is stratified by drainage class: the published Hart & Johnstone classes include well-drained and poorly drained spruce, here coded classes 6 and 7, respectively. The present is module is necessary because a) the lichen biomass models differ between spruce drainage classes; and b) drainage classes can not be determined from LandR. 
+The purpose of the `WB_VegBasedDrainage` module is to refine the vegetation classes produced by the `WB_HartJohnstoneForestClasses` module by considering drainage class. Among the broad forest stand classes produced by that module, only spruce is stratified by drainage class: the published Hart & Johnstone classes include well-drained and poorly drained spruce, here coded classes 6 and 7, respectively. The present is module is necessary because a) the lichen biomass models differ between spruce drainage classes; and b) drainage classes can not be determined from LandR. 
 
-The drainage classification is predicted from a machine learning algorithm trained on a sample of drainage classes observed in the field, or from a supplied model. The model uses both static and dynamic explanatory variables. Static variables include Topographic Wetness Index (TWI), downslope distance, aspect, categorical ecoprovince and mapped soils attributes (clay, sand, silt, and bulk density). The only dynamic covariate is forest class as determined from LandR state by the WB_HartJohnstoneForestClasses module.
+The drainage classification is predicted from a machine learning algorithm trained on a sample of drainage classes observed in the field, or from a supplied model. The model uses both static and dynamic explanatory variables. Static variables include Topographic Wetness Index (TWI), downslope distance, aspect, categorical ecoprovince and mapped soils attributes (clay, sand, silt, and bulk density). The only dynamic covariate is forest class as determined from `LandR` state by the `WB_HartJohnstoneForestClasses` module.
 
 The interval follows the coupled core or classifier interval, falling back to 10 years when neither supplies one. At initialization and each shared simulation step, the coupled events run at the same time in this order:
 
-1. At priority **8.5**, WB_HartJohnstoneForestClasses classifies the forest into classes 1–6 without drainage refinement.
-2. At priority **8.6**, WB_VegBasedDrainage predicts drainage from that current forest map and the static covariates.
+1. At priority **8.5**, `WB_HartJohnstoneForestClasses` classifies the forest into classes 1–6 without drainage refinement.
+2. At priority **8.6**, `WB_VegBasedDrainage` predicts drainage from that current forest map and the static covariates.
 3. At priority **8.7**, the classifier refines spruce into well- or poorly-drained classes 6 and 7 using the current drainage map.
 
-To avoid feeding the predicted drainage back into its own predictor, forest maps used for training extraction and prediction are converted locally to canonical `standtype` classes: 1–6 are `deci`, `mixed`, `conimix`, `jackpine`, `larch`, and `spruce`; class 7 is collapsed to 6. Only codes 1–7 and NA are accepted, and the input forest raster is not changed. Supplied plot stand types should likewise be drainage-independent.
+To avoid feeding the predicted drainage back into its own predictor, forest maps used for training extraction and prediction are converted locally to canonical `standtype` classes: 1–6 are `deci`, `mixed`, `conimix`, `jackpine`, `larch`, and `spruce`; class 7 is collapsed to 6. Only codes 1–7 and `NA` are accepted, and the input forest raster is not changed. Supplied plot stand types should likewise be drainage-independent.
 
-A supplied caret or randomForest classifier is checked for its required raster columns. The module prepares and aligns only those layers; for example, a model using only `twi` does not need soils, aspect, downslope distance, or ecoprovince. The forest raster still supplies the prediction grid and mask, even if `standtype` is not a predictor. A required layer that is unavailable at prediction, an unsupported model column, an unexpected category in a populated cell, or an infinite predictor value produces a named error. Missing cells remain unpredicted. When fitting a new model, the module still prepares the default training covariates.
+A supplied `caret` or `randomForest` classifier is checked for its required raster columns. The module prepares and aligns only those layers; for example, a model using only `twi` does not need soils, aspect, downslope distance, or ecoprovince. The forest raster still supplies the prediction grid and mask, even if `standtype` is not a predictor. A required layer that is unavailable at prediction, an unsupported model column, an unexpected category in a populated cell, or an infinite predictor value produces a named error. Missing cells remain unpredicted. When fitting a new model, the module still prepares the default training covariates.
 
-WB_VegBasedDrainage is dynamic because it depends on forest classes produced by WB_HartJohnstoneForestClasses which is itself dynamic. As relative tree species' biomass change through time, the forest classification is updated, which in turn influences the predicted drainage classes.
+`WB_VegBasedDrainage` is dynamic because it depends on forest classes produced by `WB_HartJohnstoneForestClasses` which is itself dynamic. As relative tree species' biomass change through time, the forest classification is updated, which in turn influences the predicted drainage classes.
 
 ### Authors and Citation
 
@@ -55,14 +55,14 @@ Racine, P., Caseiro Guilhem, A., Cumming, S.G. (2026) *WB_VegBasedDrainage: A Sp
 
 | Parameter | Class | Default | Description |
 | --- | --- | --- | --- |
-| WB_VegBasedDrainageTimeStep | numeric | `NA_real_` | Return interval in years. `NA` follows the core or classifier interval, or 10 if neither is available. An explicit finite positive interval must match the coupled interval. |
+| `WB_VegBasedDrainageTimeStep` | `numeric` | `NA_real_` | Return interval in years. `NA` follows the core or classifier interval, or 10 if neither is available. An explicit finite positive interval must match the coupled interval. |
 | `searchDistInPixelNb` | `numeric` | `1` | Maximum center-to-center distance in native pixels when substituting a missing cell. Set to `0` to disable substitutions. |
 | `validationBlockKm` | `numeric` | `50` | Positive side length in kilometres of the square blocks used for spatial validation. Applies only to new fits. |
-| predictionWorkers | numeric | 1 | Positive integer worker count for prediction. 1 uses the main R process; larger values start and stop a worker cluster per prediction event. Extra workers may be slower because of startup and data transfer overhead. |
-| MRDEMMode | character | `"reuse"` | DEM source and verification policy: `"refresh"`, `"reuse"`, `"localOnly"`, `"localVerify"` or `"localTrusted"`. See below. |
-| `reuseSavedModel` | logical | `FALSE` | Use the shared model in the SpaDES input directory. Fit and save there only if the file is absent. |
-| `drainageModelInputPath` | character | `""` | Load an existing model RDS with training provenance instead of fitting. |
-| `drainageModelOutputPath` | character | `""` | Save the model fitted by this run to a new RDS in an existing directory. |
+| `predictionWorkers` | `numeric` | `1` | Positive integer worker count for prediction. `1` uses the main R process; larger values start and stop a worker cluster per prediction event. Extra workers may be slower because of startup and data transfer overhead. |
+| `MRDEMMode` | `character` | `"reuse"` | DEM source and verification policy: `"refresh"`, `"reuse"`, `"localOnly"`, `"localVerify"` or `"localTrusted"`. See below. |
+| `reuseSavedModel` | `logical` | `FALSE` | Use the shared model in the SpaDES input directory. Fit and save there only if the file is absent. |
+| `drainageModelInputPath` | `character` | `""` | Load an existing model RDS with training provenance instead of fitting. |
+| `drainageModelOutputPath` | `character` | `""` | Save the model fitted by this run to a new RDS in an existing directory. |
 
 #### MRDEM source and verification modes
 
@@ -78,7 +78,7 @@ The **checksum** is a short identifying code calculated from a file's contents t
 
 | Mode | When to use it |
 | --- | --- |
-| `refresh` | Use this mode if you want to **request a fresh DEM download** when remote preparation runs and don't want to deliberately reuse the existing download. This sets `prepInputs()` purge to 7, but a matching outer cache hit can skip that call, and preparation may read the remote raster directly. It does not guarantee a new full-file download on every run. |
+| `refresh` | Use this mode if you want to **request a fresh DEM download** when remote preparation runs and don't want to deliberately reuse the existing download. This sets `prepInputs()` `purge` to `7`, but a matching outer cache hit can skip that call, and preparation may read the remote raster directly. It does not guarantee a new full-file download on every run. |
 | `reuse` **(default)** | Use this mode if you want to **allow existing downloads to be reused** and don't want to force another download. Remote DEM access is still allowed: DEM preparation may read the remote raster directly or download missing data. |
 | `localOnly` | Use this mode if you want to **use only your local DEM with ordinary cache checking** and don't want any remote DEM access or a fixed registered-source requirement. Cache checking reads the source to calculate its checksum under the standard full-file settings used here. Changed local contents are accepted; DEM preparation runs again if no matching cached result exists. Stop if the local file is missing. |
 | `localVerify` | Use this mode if you want to **recalculate and verify your local DEM's registered SHA-256 checksum whenever the module enters DEM preparation** and don't want changed contents accepted or any remote DEM access. Register the checksum on first use; stop on subsequent mismatches. The full verification happens before looking up the prepared DEM in the cache. Stop if the local file is missing. |
@@ -101,20 +101,20 @@ When `MRDEMMap` is supplied and a derivative is missing, the module writes a can
 
 | Input Object | Class | Description |
 | --- | --- | --- |
-| WB_HartJohnstoneForestClassesMap | SpatRast | Forest classification map, supplied or produced by the loaded classifier; required at prediction. |
-| pixelGroupMap | SpatRast | Optional initialization grid if the classifier has not yet produced its map. |
-| rasterToMatch | SpatRast | Optional fallback initialization grid when neither forest map nor `pixelGroupMap` is available. |
-| plotPoints | data.table | Plot data for training, with `drainage` and optionally `standtype`; see the runtime type caveat below. |
-| MRDEMMap | SpatRast | Optional Canadian MRDEM or equivalent DEM. |
-| TWIMap | SpatRast | Optional TWI; otherwise derived from MRDEM. |
-| DownslopeDistMap | SpatRast | Optional downslope distance to water; otherwise derived from MRDEM. |
-| AspectMap | SpatRast | Optional aspect; otherwise derived from MRDEM. |
-| WB_VBD_ClayMap | SpatRast | Optional clay raster; otherwise prepared from provincial soils and SoilGrids. |
-| WB_VBD_SandMap | SpatRast | Optional sand raster; otherwise prepared from provincial soils and SoilGrids. |
-| WB_VBD_SiltMap | SpatRast | Optional silt raster; otherwise prepared from provincial soils and SoilGrids. |
-| WB_VBD_BDMap | SpatRast | Optional bulk density raster; otherwise prepared from provincial soils and SoilGrids. |
-| `WB_VegBasedDrainageModel` | caret `train` or `randomForest` | Optional fitted classifier. Do not combine with `reuseSavedModel = TRUE` or either explicit model path. |
-| EcoProvincesMap | SpatRaster | Optional categorical ecoprovince predictor; otherwise derived from CEC Level 3 ecoregions. |
+| `WB_HartJohnstoneForestClassesMap` | `SpatRast` | Forest classification map, supplied or produced by the loaded classifier; required at prediction. |
+| `pixelGroupMap` | `SpatRast` | Optional initialization grid if the classifier has not yet produced its map. |
+| `rasterToMatch` | `SpatRast` | Optional fallback initialization grid when neither forest map nor `pixelGroupMap` is available. |
+| `plotPoints` | `data.table` | Plot data for training, with `drainage` and optionally `standtype`; see the runtime type caveat below. |
+| `MRDEMMap` | `SpatRast` | Optional Canadian MRDEM or equivalent DEM. |
+| `TWIMap` | `SpatRast` | Optional TWI; otherwise derived from MRDEM. |
+| `DownslopeDistMap` | `SpatRast` | Optional downslope distance to water; otherwise derived from MRDEM. |
+| `AspectMap` | `SpatRast` | Optional aspect; otherwise derived from MRDEM. |
+| `WB_VBD_ClayMap` | `SpatRast` | Optional clay raster; otherwise prepared from provincial soils and SoilGrids. |
+| `WB_VBD_SandMap` | `SpatRast` | Optional sand raster; otherwise prepared from provincial soils and SoilGrids. |
+| `WB_VBD_SiltMap` | `SpatRast` | Optional silt raster; otherwise prepared from provincial soils and SoilGrids. |
+| `WB_VBD_BDMap` | `SpatRast` | Optional bulk density raster; otherwise prepared from provincial soils and SoilGrids. |
+| `WB_VegBasedDrainageModel` | `caret` `train` or `randomForest` | Optional fitted classifier. Do not combine with `reuseSavedModel = TRUE` or either explicit model path. |
+| `EcoProvincesMap` | `SpatRaster` | Optional categorical ecoprovince predictor; otherwise derived from CEC Level 3 ecoregions. |
 
 The class column reflects the module metadata. Runtime raster validation requires single-layer `SpatRaster` objects. For initialization, the grid preference is forest map, `pixelGroupMap`, then `rasterToMatch`; without an existing forest map, a classifier provider must also be loaded.
 
@@ -181,7 +181,7 @@ Missing soil layers are prepared from AAFC/CANSIS provincial 0–5 cm, 100 m soi
 
 | Output Object | Class | Description |
 | --- | --- | --- |
-| WB_VegBasedDrainageMap | SpatRast | Raster map classified into 2 drainage classes (1 = poorly-drained, 2 = well-drained). |
+| `WB_VegBasedDrainageMap` | `SpatRast` | Raster map classified into `2` drainage classes (`1` = poorly-drained, `2` = well-drained). |
 
 The fitted model is stored as `sim$WB_VegBasedDrainageModel` but is not declared as a module output.
 
