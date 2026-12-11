@@ -17,6 +17,12 @@ defineModule(sim, list(
                   "caret", "randomForest", "pROC", "curl", "rnaturalearth", "digest"),
   loadOrder = list(after = c("WB_HartJohnstoneForestClasses")),
   parameters = rbind(
+    defineParameter("reuseSavedModel", "logical", FALSE, NA, NA,
+                    "Load the shared model from inputPath, or fit and save it there if absent."),
+    defineParameter("drainageModelInputPath", "character", "", NA, NA,
+                    "Optional existing RDS with drainage training provenance; skips fitting."),
+    defineParameter("drainageModelOutputPath", "character", "", NA, NA,
+                    "Optional new RDS path at which to save a model fitted by this run."),
     defineParameter("MRDEMMode", "character", "reuse", NA, NA,
                     "DEM source and verification policy: refresh, reuse, localOnly, localVerify or localTrusted."),
     defineParameter("predictionWorkers", "numeric", 1, 1, NA,
@@ -86,7 +92,7 @@ defineModule(sim, list(
                  sourceURL = "https://agriculture.canada.ca/atlas/data_donnees/griddedSoilsCanada/data_donnees/raster/BD/"),
     expectsInput(objectName = "WB_VegBasedDrainageModel", 
                  objectClass = "", 
-                 desc = "", 
+                 desc = "Optional fitted caret or randomForest drainage classifier, with or without training provenance.",
                  sourceURL = NA),
     expectsInput(objectName = "EcoProvincesMap", 
                  objectClass = "SpatRaster",
@@ -133,7 +139,14 @@ drainageHasClassifier <- function(sim) {
     c(names(loaded), unlist(loaded, use.names = FALSE))
 }
 
+#' Fit and optionally save a drainage model when the training inputs are ready
+#' @param sim SpaDES state with plots and prepared covariates.
+#' @param allowDefer Logical; allow the loaded classifier to provide a later forest map.
+#' @return Updated state with the fitted model, or unchanged state if deferred
+#'   or already fitted. Training may write diagnostics, update the cache and
+#'   change the RNG state; persistence writes a new RDS only when requested.
 fitDrainageModelIfReady <- function(sim, allowDefer = FALSE) {
+  # Never refit or resave an existing model.
   if (!is.null(sim$WB_VegBasedDrainageModel)) return(sim)
   if (is.null(sim$plotPoints)) stop("Drainage training requires plotPoints.")
   mapNames <- drainagePredictorMaps()
@@ -145,6 +158,7 @@ fitDrainageModelIfReady <- function(sim, allowDefer = FALSE) {
     }
     mapNames <- c(standtype = "WB_HartJohnstoneForestClassesMap", mapNames)
   }
+  # Extract from training coverage before the static layers are aligned for prediction.
   maps <- setNames(lapply(mapNames, function(nm) sim[[nm]]), names(mapNames))
   if ("standtype" %in% names(maps))
     maps$standtype <- canonicalDrainageForest(maps$standtype)
@@ -152,21 +166,45 @@ fitDrainageModelIfReady <- function(sim, allowDefer = FALSE) {
     plotPoints = sim$plotPoints, covariateMapList = maps,
     pixelDist = P(sim)$searchDistInPixelNb)
   if (is.null(sim$WB_VegBasedDrainageModel)) stop("Drainage model fitting returned no model.")
+  outputPath <- if (isTRUE(P(sim)$reuseSavedModel)) {
+    sharedDrainageModelPath()
+  } else {
+    drainageModelPath(P(sim)$drainageModelOutputPath, "drainageModelOutputPath")
+  }
+  if (nzchar(outputPath)) {
+    saveDrainageModel(sim$WB_VegBasedDrainageModel, outputPath)
+  }
   sim
+}
+
+#' Locate the drainage model shared by runs with the same input directory
+#' @return Full model filename under the SpaDES input directory. Does not create
+#'   files or directories; stops if the input directory is unavailable.
+sharedDrainageModelPath <- function() {
+  # Store the fit with project inputs, not with per-run outputs or cache files.
+  inputDir <- getPaths()$inputPath
+  if (length(inputDir) != 1L || is.na(inputDir) || !dir.exists(inputDir)) {
+    stop("reuseSavedModel requires an existing SpaDES inputPath directory.")
+  }
+  file.path(inputDir, "WB_VegBasedDrainageModel.rds")
 }
 
 #' Align only the static rasters needed for drainage prediction
 #' @param sim SpaDES state containing the fitted model and predictor rasters.
 #' @param template Single-layer prediction grid.
 #' @return Updated state with required static rasters aligned; unused inputs are untouched.
-#' @details Uses nearest-neighbor for categorical rasters and ecoprovince codes,
-#'   and bilinear interpolation otherwise. Reprojection may write temporary files.
+#' @details Checks declared units before reprojection. Uses nearest-neighbor for
+#'   categorical rasters and ecoprovince codes, and bilinear interpolation
+#'   otherwise. Reprojection may write temporary files.
 alignDrainagePredictionInputs <- function(sim, template) {
   validateDrainageRaster(template, "prediction grid")
   required <- intersect(names(drainagePredictorSchema(sim$WB_VegBasedDrainageModel)), names(drainagePredictorMaps()))
+  maps <- setNames(lapply(drainagePredictorMaps()[required], function(nm) sim[[nm]]), required)
+  checkDrainageModelUnits(sim$WB_VegBasedDrainageModel, maps)
   # Match named predictors to their simulation objects and align them as needed.
-  for (nm in drainagePredictorMaps()[required]) {
-    x <- sim[[nm]]
+  for (predictor in required) {
+    nm <- drainagePredictorMaps()[[predictor]]
+    x <- maps[[predictor]]
     validateDrainageRaster(x, nm)
     if (!terra::compareGeom(x, template, stopOnError = FALSE)) {
       # Province codes are categories; interpolation would invent invalid codes.
@@ -211,11 +249,37 @@ reComputeDrainageMap <- function(sim) {
 #' Prepare and validate the inputs for drainage prediction and optional training
 #' @param sim SpaDES simulation state containing any supplied inputs.
 #' @return Updated simulation state with the prepared predictors and any fitted model.
-#' @details Missing inputs may require downloads, cache writes, and WhiteboxTools.
+#' @details May read a model RDS or write a newly fitted one when requested.
+#'   Missing inputs may require downloads, cache writes, and WhiteboxTools.
 #'   A supplied DEM bypasses MRDEM acquisition and is staged only if needed.
 .inputObjects <- function(sim) {
   demPolicy <- resolveMRDEMMode(P(sim)$MRDEMMode)
   userTags <- c(currentModule(sim), "function:.inputObjects") 
+  # Load before selecting layers so reusing a model never prepares training inputs.
+  reuse <- P(sim)$reuseSavedModel
+  if (is.null(reuse)) reuse <- FALSE
+  if (!is.logical(reuse) || length(reuse) != 1L || is.na(reuse)) {
+    stop("reuseSavedModel must be TRUE or FALSE.")
+  }
+  inputPath <- drainageModelPath(P(sim)$drainageModelInputPath, "drainageModelInputPath")
+  outputPath <- drainageModelPath(P(sim)$drainageModelOutputPath, "drainageModelOutputPath")
+  if (reuse && (nzchar(inputPath) || nzchar(outputPath) || !is.null(sim$WB_VegBasedDrainageModel))) {
+    stop("reuseSavedModel cannot be combined with an explicit model path or a supplied WB_VegBasedDrainageModel.")
+  }
+  if ((nzchar(inputPath) && !is.null(sim$WB_VegBasedDrainageModel)) ||
+      (nzchar(outputPath) && (nzchar(inputPath) || !is.null(sim$WB_VegBasedDrainageModel)))) {
+    stop("Choose only one drainage model option: supply a model, load an RDS, or save a new fit.")
+  }
+  if (nzchar(inputPath)) sim$WB_VegBasedDrainageModel <- loadDrainageModel(inputPath)
+  if (nzchar(outputPath)) checkNewDrainageModelPath(outputPath)
+  if (reuse) {
+    # Only an absent file triggers fitting; an occupied but invalid path must fail.
+    sharedPath <- sharedDrainageModelPath()
+    link <- Sys.readlink(sharedPath)
+    if (file.exists(sharedPath) || (!is.na(link) && nzchar(link))) {
+      sim$WB_VegBasedDrainageModel <- loadDrainageModel(sharedPath)
+    }
+  }
   ##############################################################################
   # A loaded classifier is a provider even before its first classification event.
   ##############################################################################
@@ -244,8 +308,11 @@ reComputeDrainageMap <- function(sim) {
   # Use our own plotPoints data if none is supplied
   ##############################################################################
   needsTraining <- is.null(sim$WB_VegBasedDrainageModel)
-  requiredMaps <- unname(drainagePredictorMaps()[intersect(
-    names(drainagePredictorSchema(sim$WB_VegBasedDrainageModel)), names(drainagePredictorMaps()))])
+  predictorMaps <- drainagePredictorMaps()[intersect(
+    names(drainagePredictorSchema(sim$WB_VegBasedDrainageModel)), names(drainagePredictorMaps()))]
+  checkDrainageModelUnits(sim$WB_VegBasedDrainageModel,
+                          lapply(predictorMaps, function(nm) sim[[nm]]))
+  requiredMaps <- unname(predictorMaps)
   if (is.null(sim$plotPoints) && needsTraining){
     message("##############################################################################")   
     message("plotPoints not supplied.")   

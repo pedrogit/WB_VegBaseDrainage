@@ -445,6 +445,150 @@ testthat::test_that("observed categories must match labels from the fitted formu
   testthat::expect_equal(as.numeric(terra::values(e$computeDrainageMap(model, grid))), c(1, 2, 2, NA))
 })
 
+testthat::test_that("a forward fit records provenance and reloads for prediction", {
+  for (pkg in c("caret", "randomForest", "pROC", "reproducible")) {
+    testthat::skip_if_not_installed(pkg)
+  }
+  e <- drainageTestEnv()
+  folder <- withr::local_tempdir(tmpdir = Sys.getenv("WB_DRAINAGE_TEST_SCRATCH", unset = tempdir()))
+  path <- file.path(folder, "drainage.rds")
+  e$P <- function(sim) c(list(MRDEMMode = "reuse", searchDistInPixelNb = 0,
+                             predictionWorkers = 1L), sim$modelFiles)
+  e$ncell <- terra::ncell
+  e$twoClassSummary <- caret::twoClassSummary
+  e$train <- caret::train
+  e$confusionMatrix <- caret::confusionMatrix
+  e$varImp <- caret::varImp
+  # Fit a real model but keep resampling small and avoid production caches.
+  e$Cache <- function(fun, formula, data, method, trControl, ...) {
+    trControl$number <- 2
+    trControl$repeats <- 1
+    fun(formula, data = data, method = method, trControl = trControl, metric = "ROC",
+        tuneGrid = data.frame(mtry = ncol(data) - 1L), ntree = 11)
+  }
+  sim <- drainageTestInputs(e)
+  grid <- terra::setValues(sim$WB_HartJohnstoneForestClassesMap, c(6, 1, 1, NA))
+  sim$WB_HartJohnstoneForestClassesMap <- grid
+  sim$WB_VegBasedDrainageModel <- NULL
+  sim$DownslopeDistMap <- terra::setValues(grid, c(1, 100, 1, 100))
+  terra::units(sim$DownslopeDistMap) <- "m"
+  sim$EcoProvincesMap <- terra::as.factor(terra::setValues(grid, c(1, 1, 2, 2)))
+  sim$EcoProvincesMap <- methods::selectMethod("levels<-", "SpatRaster")(
+    sim$EcoProvincesMap, data.frame(id = 1:2, province = c("north", "south"))
+  )
+  sim$plotPoints <- terra::vect(data.frame(
+    x = rep(c(50, 150), each = 20), y = rep(c(50, 150), times = 20),
+    standtype = factor(rep(c("deci", "spruce"), times = 20)),
+    drainage = factor(rep(c("poorly.drained", "well.drained"), each = 20))
+  ), geom = c("x", "y"), crs = terra::crs(grid))
+  sim$modelFiles <- list(drainageModelOutputPath = path)
+  invisible(utils::capture.output(fitted <- suppressMessages(e$.inputObjects(sim))))
+  testthat::expect_true(file.exists(path))
+  testthat::expect_length(list.files(folder, all.files = TRUE, no.. = TRUE), 1)
+  model <- fitted$WB_VegBasedDrainageModel
+  record <- attr(model, "drainageProvenance")
+  testthat::expect_identical(record$predictors$standtype, c("deci", "spruce"))
+  testthat::expect_identical(record$predictors$ecoprov, c("north", "south"))
+  testthat::expect_identical(record$units[["downslope_dist"]], "m")
+  testthat::expect_identical(record$training$seed, 1990L)
+  testthat::expect_match(record$training$trainChecksum, "^[a-f0-9]{64}$")
+  testthat::expect_match(record$training$plotChecksum, "^[a-f0-9]{64}$")
+  testthat::expect_equal(c(record$training$nTrain, record$training$nTest), c(28, 12))
+  testthat::expect_equal(sum(record$validation$heldOut$table), 12)
+  testthat::expect_identical(record$software$packages[["caret"]], as.character(utils::packageVersion("caret")))
+  testthat::expect_error(e$.inputObjects(sim), "output already exists")
+
+  # Automatic reuse writes a single shared input file on the first run only.
+  sharedDir <- file.path(folder, "inputs")
+  dir.create(sharedDir)
+  e$getPaths <- function() list(inputPath = sharedDir)
+  sharedPath <- file.path(sharedDir, "WB_VegBasedDrainageModel.rds")
+  automatic <- sim
+  automatic$modelFiles <- list(reuseSavedModel = TRUE)
+  fits <- 0L
+  e$fit_WB_VegBasedDrainageModel <- function(...) {
+    fits <<- fits + 1L
+    model
+  }
+  first <- e$.inputObjects(automatic)
+  testthat::expect_true(file.exists(sharedPath))
+  testthat::expect_identical(fits, 1L)
+  automatic$plotPoints <- NULL
+  second <- e$.inputObjects(automatic)
+  testthat::expect_null(second$plotPoints)
+  testthat::expect_identical(fits, 1L)
+  testthat::expect_identical(attr(second$WB_VegBasedDrainageModel, "drainageProvenance"),
+                             attr(first$WB_VegBasedDrainageModel, "drainageProvenance"))
+  incompatible <- automatic
+  incompatible$DownslopeDistMap <- terra::deepcopy(automatic$DownslopeDistMap)
+  terra::units(incompatible$DownslopeDistMap) <- "km"
+  testthat::expect_error(e$.inputObjects(incompatible), "downslope_dist.*units mismatch")
+  writeLines("not an RDS", sharedPath)
+  testthat::expect_error(e$.inputObjects(automatic), "Cannot read drainage model RDS")
+  testthat::expect_identical(readLines(sharedPath), "not an RDS")
+  testthat::expect_identical(fits, 1L)
+  for (param in c("drainageModelInputPath", "drainageModelOutputPath")) {
+    conflict <- automatic
+    conflict$modelFiles[[param]] <- path
+    testthat::expect_error(e$.inputObjects(conflict), "reuseSavedModel cannot be combined")
+  }
+  conflict <- automatic
+  conflict$WB_VegBasedDrainageModel <- model
+  testthat::expect_error(e$.inputObjects(conflict), "reuseSavedModel cannot be combined")
+
+  # Replay without plots or training; use only the saved model's predictors.
+  e$Cache <- e$fit_WB_VegBasedDrainageModel <- e$getAndcleanPlotData <- function(...) stop("unexpected preparation")
+  sim$plotPoints <- NULL
+  sim$modelFiles <- list(drainageModelInputPath = path)
+  loaded <- e$.inputObjects(sim)
+  testthat::expect_identical(attr(loaded$WB_VegBasedDrainageModel, "drainageProvenance"), record)
+  testthat::expect_null(loaded$plotPoints)
+  testthat::expect_equal(
+    terra::values(suppressMessages(e$reComputeDrainageMap(loaded)$WB_VegBasedDrainageMap)),
+    terra::values(suppressMessages(e$reComputeDrainageMap(fitted)$WB_VegBasedDrainageMap))
+  )
+
+  # Conflicting declarations fail even before alignment; unknown units are allowed.
+  terra::units(sim$DownslopeDistMap) <- "km"
+  testthat::expect_error(e$.inputObjects(sim), "downslope_dist.*units mismatch.*'m'.*'km'")
+  loaded$DownslopeDistMap <- sim$DownslopeDistMap
+  testthat::expect_error(e$reComputeDrainageMap(loaded), "downslope_dist.*units mismatch")
+  terra::units(sim$DownslopeDistMap) <- ""
+  testthat::expect_null(e$.inputObjects(sim)$plotPoints)
+  loaded <- e$.inputObjects(sim)
+  loaded$EcoProvincesMap <- methods::selectMethod("levels<-", "SpatRaster")(
+    loaded$EcoProvincesMap, data.frame(id = 1:2, province = c("north", "new"))
+  )
+  testthat::expect_error(suppressMessages(e$reComputeDrainageMap(loaded)), "ecoprov.*unknown categories.*new")
+  sim$WB_VegBasedDrainageModel <- model
+  testthat::expect_error(e$.inputObjects(sim), "Choose only one drainage model option")
+})
+
+testthat::test_that("loading rejects absent, unreadable and incompatible model artifacts", {
+  testthat::skip_if_not_installed("randomForest")
+  e <- drainageTestEnv()
+  folder <- withr::local_tempdir(tmpdir = Sys.getenv("WB_DRAINAGE_TEST_SCRATCH", unset = tempdir()))
+  path <- file.path(folder, "drainage.rds")
+  testthat::expect_error(e$loadDrainageModel(path), "RDS not found")
+  writeLines("not an RDS", path)
+  testthat::expect_error(e$loadDrainageModel(path), "Cannot read drainage model RDS")
+  train <- data.frame(twi = rep(1:2, each = 10), drainage = factor(
+    rep(c("poorly.drained", "well.drained"), each = 10)))
+  model <- randomForest::randomForest(drainage ~ twi, train, ntree = 1)
+  saveRDS(model, path)
+  testthat::expect_error(e$loadDrainageModel(path), "version 1 training provenance")
+  record <- list(version = 1L, predictors = list(twi = "not a numeric predictor"),
+                 units = c(twi = NA_character_), response = model$classes)
+  attr(model, "drainageProvenance") <- record
+  saveRDS(model, path)
+  testthat::expect_error(e$loadDrainageModel(path), "predictor schema does not match")
+  record$predictors <- e$drainagePredictorSchema(model)
+  record$response <- rev(record$response)
+  attr(model, "drainageProvenance") <- record
+  saveRDS(model, path)
+  testthat::expect_error(e$loadDrainageModel(path), "response levels")
+})
+
 testthat::test_that("prediction worker counts are validated", {
   e <- drainageTestEnv()
   testthat::expect_identical(e$validatePredictionWorkers(1), 1L)

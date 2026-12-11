@@ -193,8 +193,9 @@ processFingerprintedDEM <- function(
 #'   2 = well.drained, and NA where predictors are missing.
 #' @details Only predictors used by the model are required; omitted layers default
 #'   to NULL. Required grids must match the forest grid. Missing layers, unknown
-#'   categories and infinite values fail before prediction. NA and NaN are treated
-#'   as missing. Forest class 7 is locally collapsed to 6 without changing the input.
+#'   categories, conflicting declared units and infinite values fail before
+#'   prediction. NA and NaN are treated as missing. Forest class 7 is locally
+#'   collapsed to 6 without changing the input.
 #'   Multiple workers start a temporary cluster using the current library paths
 #'   and caret/randomForest; the cluster is stopped on exit. Raster operations
 #'   may use temporary files. Random-forest vote ties may consume random numbers;
@@ -231,6 +232,7 @@ computeDrainageMap <- function(
     bd = WB_VBD_BDMap,
     ecoprov = EcoProvincesMap
   )[names(schema)]
+  checkDrainageModelUnits(WB_VegBasedDrainageModel, maps)
   # Require matching grids so each cell describes the same location.
   for (nm in names(maps)) {
     validateDrainageRaster(maps[[nm]], nm)
@@ -311,6 +313,127 @@ drainagePredictorSchema <- function(model) {
   unknown <- setdiff(columns, supported)
   if (length(unknown)) stop("No drainage raster source for model predictor(s): ", paste(unknown, collapse = ", "))
   setNames(lapply(columns, function(nm) if (is.character(labels[[nm]])) labels[[nm]]), columns)
+}
+
+#' Get declared units from one predictor raster
+#' @param x A single-layer SpatRaster or NULL if the layer is unavailable.
+#' @return Trimmed unit string or `NA_character_` if none is declared.
+#'   Does not infer value units from the grid's coordinate reference system.
+drainageRasterUnits <- function(x) {
+  # Only raster value metadata can establish a declared unit.
+  if (!inherits(x, "SpatRaster") || terra::nlyr(x) != 1L) return(NA_character_)
+  unit <- trimws(terra::units(x))
+  if (length(unit) != 1L || is.na(unit) || !nzchar(unit)) NA_character_ else unit
+}
+
+#' Validate the training record stored on a fitted drainage model
+#' @param model Fitted classifier carrying a `drainageProvenance` attribute.
+#' @return Version 1 record, invisibly. Stops if the version, predictor schema,
+#'   units metadata or response levels disagree with the supported format.
+validateDrainageProvenance <- function(model) {
+  # Check the record against the fitted object rather than trusting its labels.
+  record <- attr(model, "drainageProvenance", exact = TRUE)
+  if (!is.list(record) || !identical(record$version, 1L)) {
+    stop("Expected a drainage model RDS with version 1 training provenance.")
+  }
+  schema <- drainagePredictorSchema(model)
+  if (!identical(record$predictors, schema)) {
+    stop("Drainage provenance predictor schema does not match the fitted model.")
+  }
+  if (!is.character(record$units) || !identical(names(record$units), names(schema)) ||
+      any(!is.na(record$units) & !nzchar(trimws(record$units)))) {
+    stop("Invalid drainage provenance predictor units.")
+  }
+  response <- as.character(if (inherits(model, "train")) model$levels else model$classes)
+  if (!identical(record$response, response) ||
+      !identical(response, c("poorly.drained", "well.drained"))) {
+    stop("Saved drainage model must use response levels poorly.drained, well.drained in that order.")
+  }
+  invisible(record)
+}
+
+#' Reject conflicting units on predictors with comparable metadata
+#' @param model Fitted classifier. A plain model without a training record is allowed.
+#' @param maps Named list of predictor rasters, keyed by model column name.
+#' @return NULL, invisibly. A mismatch fails by predictor name. Missing units on
+#'   either side are unchecked; no conversion or unit inference is performed.
+checkDrainageModelUnits <- function(model, maps) {
+  # Preserve legacy model injection and check only predictors with declared units.
+  if (is.null(attr(model, "drainageProvenance", exact = TRUE))) return(invisible(NULL))
+  record <- validateDrainageProvenance(model)
+  for (nm in intersect(names(record$units), names(maps))) {
+    expected <- record$units[[nm]]
+    actual <- drainageRasterUnits(maps[[nm]])
+    if (!is.na(expected) && !is.na(actual) && trimws(expected) != actual) {
+      stop("Drainage predictor '", nm, "' units mismatch: trained with '", expected,
+           "', supplied '", actual, "'.")
+    }
+  }
+  invisible(NULL)
+}
+
+#' Resolve an optional drainage model file parameter
+#' @param path Character scalar path, empty string, or NULL for an unset value.
+#' @param name Parameter name for error messages.
+#' @return Expanded path or empty string; does not open the file.
+drainageModelPath <- function(path, name) {
+  # An omitted parameter has the same meaning as the empty default.
+  if (is.null(path)) return("")
+  if (!is.character(path) || length(path) != 1L || is.na(path)) {
+    stop(name, " must be a single path or an empty string.")
+  }
+  path.expand(path)
+}
+
+#' Check that a model can be saved without replacing an existing path
+#' @param path Nonempty destination path in an existing directory.
+#' @return NULL, invisibly; stops for a missing parent directory or occupied path.
+checkNewDrainageModelPath <- function(path) {
+  # Fail before training for unusable destinations and preserve existing artifacts.
+  if (!nzchar(path) || !dir.exists(dirname(path))) {
+    stop("Drainage model output requires a path in an existing directory: ", path)
+  }
+  link <- Sys.readlink(path)
+  if (file.exists(path) || (!is.na(link) && nzchar(link))) {
+    stop("Drainage model output already exists: ", path)
+  }
+  invisible(NULL)
+}
+
+#' Save a fitted drainage model and its training provenance as one RDS
+#' @param model Fitted classifier with a valid `drainageProvenance` attribute.
+#' @param path New output path in an existing directory.
+#' @return Destination path, invisibly. Stages the RDS beside its destination,
+#'   then publishes it under a lock shared by module writers. Never intentionally
+#'   replaces an existing artifact. Removes the staging file and lock on exit.
+saveDrainageModel <- function(model, path) {
+  # Validate the model and serialize it under a lock before publishing.
+  validateDrainageProvenance(model)
+  path <- drainageModelPath(path, "drainageModelOutputPath")
+  checkNewDrainageModelPath(path)
+  lock <- paste0(path, ".lock")
+  if (!dir.create(lock, showWarnings = FALSE)) stop("Cannot lock drainage model output: ", path)
+  on.exit(unlink(lock, recursive = TRUE), add = TRUE)
+  staged <- file.path(lock, "model.rds")
+  saveRDS(model, staged)
+  checkNewDrainageModelPath(path)
+  if (!file.rename(staged, path)) stop("Cannot publish drainage model: ", path)
+  invisible(path)
+}
+
+#' Load a trusted versioned drainage model artifact
+#' @param path Nonempty path to an RDS produced by `saveDrainageModel()`.
+#' @return Fitted classifier with its attached record. Reads the file and stops
+#'   for missing, unreadable or incompatible artifacts; does not fall back to fitting.
+loadDrainageModel <- function(path) {
+  # Treat a failed load as an error rather than silently retraining.
+  path <- drainageModelPath(path, "drainageModelInputPath")
+  if (!file.exists(path) || dir.exists(path)) stop("Drainage model RDS not found: ", path)
+  model <- tryCatch(readRDS(path), error = function(e) {
+    stop("Cannot read drainage model RDS at ", path, ": ", conditionMessage(e), call. = FALSE)
+  })
+  validateDrainageProvenance(model)
+  model
 }
 
 #' Check that a drainage predictor's values match its fitted model column
@@ -1354,7 +1477,8 @@ getAndPatchCANSISSoilMap <- function(
 #'   raster's mean cell resolution to obtain its coordinate-unit search radius.
 #' @return Point SpatVector with predictor attributes added or replaced.
 #'   Missing results remain NA; no rows are removed.
-#' @details Uses bilinear extraction with terra's categorical-layer handling.
+#' @details Uses bilinear extraction for numeric rasters and simple cell lookup
+#'   for categorical rasters to retain labels instead of interpolating codes.
 #'   Stops for invalid names, layer counts, or unexpected extraction shapes.
 #'   Does not explicitly reproject inputs or validate `pixelDist`.
 extractDrainagePredictors <- function(
@@ -1380,11 +1504,11 @@ extractDrainagePredictors <- function(
     }
     # File-backed layer names are not part of the model's predictor schema.
     names(raster) <- predictor
-    # Search nearby cells using a radius scaled to this raster's resolution.
+    # Preserve category labels and scale the search radius to the raster resolution.
     extracted <- terra::extract(
       raster,
       plotPoints,
-      method = "bilinear",
+      method = if (is.factor(raster)) "simple" else "bilinear",
       search_radius = pixelDist * mean(terra::res(raster)),
       ID = FALSE
     )
@@ -1407,8 +1531,9 @@ extractDrainagePredictors <- function(
 #'   accepted by `extractDrainagePredictors()`; names become model columns.
 #' @param pixelDist Extraction search radius in pixels, default 0; see
 #'   `extractDrainagePredictors()` for conversion to coordinate units.
-#' @return Fitted caret `train` object for random-forest classification. Other
-#'   plot attributes except `X` and `plot` also enter the model formula.
+#' @return Fitted caret `train` object for random-forest classification, with
+#'   training provenance in its `drainageProvenance` attribute. Other plot
+#'   attributes except `X` and `plot` also enter the model formula.
 #' @details Removes rows missing named predictors or response, then partitions
 #'   approximately 70 percent for training and 30 percent for testing. Uses
 #'   repeated cross-validation (five repeats), down-sampling, class probabilities,
@@ -1427,6 +1552,10 @@ fit_WB_VegBasedDrainageModel <- function(
 ) {
   # Attach raster predictors to the observed drainage plots.
   nbPlotPoints <- nrow(plotPoints)
+  plotChecksum <- digest::digest(
+    list(crs = terra::crs(plotPoints), points = as.data.frame(plotPoints, geom = "WKT")),
+    algo = "sha256"
+  )
   message(
     "Fitting a model using the plot points provided in the data folder (n=",
     nbPlotPoints,
@@ -1501,7 +1630,9 @@ fit_WB_VegBasedDrainageModel <- function(
   #modelData$standtype <- as.integer(modelData$standtype)
 
   # Keep a repeatable, class-stratified test split outside model training.
-  set.seed(1990)
+  seed <- 1990L
+  rngKind <- RNGkind()
+  set.seed(seed)
   inTraining <- caret::createDataPartition(
     modelData$drainage,
     p = 0.7,
@@ -1520,7 +1651,7 @@ fit_WB_VegBasedDrainageModel <- function(
   )
 
   # Tune with repeated cross-validation and down-sample classes within resampling.
-  set.seed(1990)
+  set.seed(seed)
   fitControl <- caret::trainControl(
     method = "repeatedcv",
     repeats = 5,
@@ -1551,11 +1682,48 @@ fit_WB_VegBasedDrainageModel <- function(
     "------------------------------------------------------------------------------"
   )
   # Report held-out classification results separately from training summaries.
-  print(confusionMatrix(predict(drainageModel, testSet), testSet$drainage))
+  heldOut <- confusionMatrix(predict(drainageModel, testSet), testSet$drainage)
+  print(heldOut)
 
   message(
     "------------------------------------------------------------------------------"
   )
+  # Record the inputs and diagnostics without embedding plot coordinates or rasters.
+  # Fingerprint the actual model rows, not just filenames that could be reused.
+  schema <- drainagePredictorSchema(drainageModel)
+  packages <- c("caret", "randomForest", "terra", "reproducible", "pROC")
+  attr(drainageModel, "drainageProvenance") <- list(
+    version = 1L,
+    recordedAt = Sys.time(),
+    predictors = schema,
+    units = setNames(vapply(names(schema), function(nm) {
+      drainageRasterUnits(covariateMapList[[nm]])
+    }, character(1)), names(schema)),
+    response = as.character(drainageModel$levels),
+    training = list(
+      plotChecksum = plotChecksum,
+      trainChecksum = digest::digest(trainSet, algo = "sha256"),
+      testChecksum = digest::digest(testSet, algo = "sha256"),
+      rasterSources = lapply(covariateMapList, terra::sources),
+      nPlots = nbPlotPoints,
+      nTrain = nrow(trainSet),
+      nTest = nrow(testSet),
+      searchRadiusPixels = pixelDist,
+      seed = seed,
+      rngKind = rngKind
+    ),
+    software = list(R = as.character(getRversion()), packages = setNames(vapply(
+      packages, function(pkg) as.character(utils::packageVersion(pkg)), character(1)
+    ), packages)),
+    validation = list(
+      split = "70/30 random stratified (not spatial)",
+      heldOut = heldOut,
+      resampling = drainageModel$control[c("method", "number", "repeats", "sampling")],
+      tuningResults = drainageModel$results,
+      bestTune = drainageModel$bestTune
+    )
+  )
+
   # Show predictor importance and return the fitted model for map prediction.
   print(varImp(drainageModel))
   return(drainageModel)

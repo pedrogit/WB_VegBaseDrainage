@@ -59,6 +59,9 @@ Racine, P., Caseiro Guilhem, A., Cumming, S.G. (2026) *WB_VegBasedDrainage: A Sp
 | searchDistInPixelNb | numeric | 1 | Search distance for non-NA values during plot extraction, in pixels (multiplied by mean raster resolution). |
 | predictionWorkers | numeric | 1 | Positive integer worker count for prediction. 1 uses the main R process; larger values start and stop a worker cluster per prediction event. Extra workers may be slower because of startup and data transfer overhead. |
 | MRDEMMode | character | `"reuse"` | DEM source and verification policy: `"refresh"`, `"reuse"`, `"localOnly"`, `"localVerify"` or `"localTrusted"`. See below. |
+| `reuseSavedModel` | logical | `FALSE` | Use the shared model in the SpaDES input directory. Fit and save there only if the file is absent. |
+| `drainageModelInputPath` | character | `""` | Load an existing model RDS with training provenance instead of fitting. |
+| `drainageModelOutputPath` | character | `""` | Save the model fitted by this run to a new RDS in an existing directory. |
 
 #### MRDEM source and verification modes
 
@@ -109,7 +112,7 @@ When `MRDEMMap` is supplied and a derivative is missing, the module writes a can
 | WB_VBD_SandMap | SpatRast | Optional sand raster; otherwise prepared from provincial soils and SoilGrids. |
 | WB_VBD_SiltMap | SpatRast | Optional silt raster; otherwise prepared from provincial soils and SoilGrids. |
 | WB_VBD_BDMap | SpatRast | Optional bulk density raster; otherwise prepared from provincial soils and SoilGrids. |
-| WB_VegBasedDrainageModel | Not specified | Optional fitted model compatible with the module's prediction columns. Its metadata class and description are empty. |
+| `WB_VegBasedDrainageModel` | caret `train` or `randomForest` | Optional fitted classifier. Do not combine with `reuseSavedModel = TRUE` or either explicit model path. |
 | EcoProvincesMap | SpatRaster | Optional categorical ecoprovince predictor; otherwise derived from CEC Level 3 ecoregions. |
 
 The class column reflects the module metadata. Runtime raster validation requires single-layer `SpatRaster` objects. For initialization, the grid preference is forest map, `pixelGroupMap`, then `rasterToMatch`; without an existing forest map, a classifier provider must also be loaded.
@@ -117,6 +120,49 @@ The class column reflects the module metadata. Runtime raster validation require
 Although metadata declares `plotPoints` as a `data.table`, the training path buffers it with `terra` and expects spatial points. The default CSV is converted to a projected `SpatVector` using its `Longitude` and `Latitude` columns; a supplied plain table is not automatically converted. Provide compatible spatial points with a `drainage` attribute and, optionally, drainage-independent `standtype`. If `standtype` is absent, it is extracted from the forest map, with fitting deferred until that map exists if necessary. Extra point attributes can become predictors because fitting uses `drainage ~ .` (only `X` and `plot` are removed); supply only appropriate model attributes.
 
 If a model is supplied, fitting, default plot loading, and the 100 km plot-buffer coverage are skipped; plots are not required. Predictor preparation and a forest map at prediction are still required. Otherwise the default plot data are loaded if no plots are supplied, and fitting uses a random forest with a 70/30 training/test split. Prediction defaults to the main R process; set `params$WB_VegBasedDrainage$predictionWorkers` to a larger positive integer to enable parallel prediction. This setting does not control model training. Random-forest vote ties retain the model's existing random tie-breaking behaviour and can differ between worker counts.
+
+#### Save and reuse a model in forward runs
+
+Saving a fitted drainage model lets you compare forward scenarios, such as two forest succession scenarios, using the same drainage classifier. Each run still predicts drainage from its own simulated forest maps and other predictors, but differences in the resulting drainage maps cannot come from refitting the classifier. Reuse also skips model fitting and training-plot preparation; each run still needs its prediction rasters.
+
+The saved training record lets you check which inputs and settings produced the model and catches some incompatible inputs. For example, a downslope-distance raster declared in kilometres is rejected if the model was trained using metres. If either raster has no declared units, that check is unavailable.
+
+**For routine runs that share one fit**, set the `reuseSavedModel` parameter before calling `simInit()`:
+
+```r
+params$WB_VegBasedDrainage$reuseSavedModel <- TRUE
+```
+
+This uses one file for both saving and loading: `WB_VegBasedDrainageModel.rds` directly in the SpaDES `inputPath` directory (for example, `inputs/WB_VegBasedDrainageModel.rds` if you set `paths$inputPath` to `inputs`). Use the same project-specific input directory across runs that should share a fit. The file is not stored in a per-run output directory or in the cache. The input directory must exist and be writable when saving a new fit.
+
+- **First run, file absent:** The module fits using the configured training inputs and saves the result. If fitting needs the first forest classification, it waits as usual and saves once the fit is ready.
+- **Later runs, file present:** The module loads the saved fit instead of training. Changing the training plots or extraction settings does not refresh it. An unreadable or incompatible model stops the run; it is not silently replaced.
+- **To retrain deliberately:** Archive the shared RDS under a different name, then run again with the `reuseSavedModel` parameter enabled. To keep the current shared fit in place and save an alternative, use an explicit output path instead.
+
+**For named or alternative fits**, leave the boolean off and use an explicit path. This is useful when comparing different fitted classifiers, sharing a model with another project, or recording exactly which file a run used:
+
+| Setting | What the module does |
+| --- | --- |
+| `drainageModelOutputPath` only | Fit and save to a new file in an existing directory. Do not overwrite an existing file. |
+| `drainageModelInputPath` only | Load that exact RDS. If the file is absent, stop rather than fitting a new model. |
+| Neither path, boolean off | Fit as usual without writing a model RDS, unless a fitted `WB_VegBasedDrainageModel` input is supplied. This is the default. |
+
+Choose only one option: automatic reuse, one explicit path, or a supplied fitted model object. The module stops if options are combined. With automatic reuse, the module chooses whether to read or write the same file based on whether it exists. The two explicit paths request separate actions—load an existing fit or save a newly trained fit—so setting both is not the same as automatic reuse.
+
+For example, with an existing `models` directory:
+
+```r
+# Training run: set before simInit().
+params$WB_VegBasedDrainage$drainageModelOutputPath <- "models/drainage.rds"
+
+# Later run: load the fitted model instead of training again.
+params$WB_VegBasedDrainage$drainageModelOutputPath <- NULL
+params$WB_VegBasedDrainage$drainageModelInputPath <- "models/drainage.rds"
+```
+
+The RDS contains the fitted classifier and its versioned `drainageProvenance` attribute. Inspect it with `attr(readRDS("models/drainage.rds"), "drainageProvenance")`. It records the fitted predictor columns and categorical labels, declared raster value units, response class order, raster source names when available, SHA-256 checksums of the input plots and extracted train/test tables, row counts, search radius, seed and RNG kind, and R and package versions. Training extracts labels from categorical rasters without interpolating their codes. The record also includes tuning results and the held-out confusion matrix from the existing random stratified split. These results do not measure performance on geographically independent data. The checksums identify the recorded inputs; they do not verify new prediction rasters against training files.
+
+Loading an absent, unreadable, or incompatible RDS stops the run rather than refitting. When both the training raster and the prediction raster declare value units, their labels must match (for example, `"m"` and `"km"` conflict). Set the raster's `terra::units()` metadata when the units are known. Missing units remain unchecked; the module neither infers them from the CRS nor converts values. The observed category checks still apply. Use only trusted RDS files. For an older model saved without provenance, keep using the `WB_VegBasedDrainageModel` input variable; provenance-based checks are unavailable. Existing output files are not overwritten.
 
 #### Covariate sources
 
