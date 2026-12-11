@@ -211,7 +211,7 @@ alignDrainagePredictionInputs <- function(sim, template) {
     validateDrainageRaster(x, nm)
     if (!terra::compareGeom(x, template, stopOnError = FALSE)) {
       # Province codes are categories; interpolation would invent invalid codes.
-      method <- if (nm == "EcoProvincesMap" || is.factor(x)) "near" else "bilinear"
+      method <- if (nm == "EcoProvincesMap" || terra::is.factor(x)) "near" else "bilinear"
       x <- terra::project(x, template, method = method)
     }
     sim[[nm]] <- x

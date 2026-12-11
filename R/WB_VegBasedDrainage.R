@@ -446,12 +446,12 @@ loadDrainageModel <- function(path) {
 validateDrainagePredictor <- function(x, name, labels) {
   if (is.null(labels)) {
     # A range checks for infinities without loading all cells into an R vector.
-    if (is.factor(x)) stop("Drainage predictor '", name, "' must be numeric, not categorical.")
+    if (terra::is.factor(x)) stop("Drainage predictor '", name, "' must be numeric, not categorical.")
     if (any(is.infinite(as.matrix(terra::global(x, "range", na.rm = TRUE))))) {
       stop("Drainage predictor '", name, "' contains infinite values.")
     }
   } else {
-    if (!is.factor(x)) stop("Drainage predictor '", name, "' requires categorical labels.")
+    if (!terra::is.factor(x)) stop("Drainage predictor '", name, "' requires categorical labels.")
     # Check observed IDs so unused legend entries do not invalidate a map.
     legend <- terra::levels(x)[[1]]
     accepted <- legend[[2]] %in% labels
@@ -1552,7 +1552,7 @@ extractDrainagePredictors <- function(
     # Check the containing cell first: bilinear extraction can otherwise fill a
     # blank cell implicitly, without honoring the substitution limit.
     direct <- terra::extract(raster, cell)[[1L]]
-    categorical <- is.factor(raster) || predictor %in% c("standtype", "ecoprov")
+    categorical <- terra::is.factor(raster) || predictor %in% c("standtype", "ecoprov")
     valid <- if (is.numeric(direct)) is.finite(direct) else !is.na(direct)
     values <- direct
     values[!valid] <- NA

@@ -304,6 +304,17 @@ testthat::test_that("forest normalization always restores six canonical labels",
   }
 })
 
+testthat::test_that("raster validation uses terra dispatch even when base is.factor is in scope", {
+  e <- drainageTestEnv()
+  e$is.factor <- base::is.factor
+  r <- e$canonicalDrainageForest(drainageTestInputs(e)$WB_HartJohnstoneForestClassesMap)
+  testthat::expect_false(base::is.factor(r))
+  testthat::expect_true(terra::is.factor(r))
+  testthat::expect_s4_class(e$validateDrainagePredictor(r, "standtype", terra::levels(r)[[1]]$class),
+    "SpatRaster")
+  testthat::expect_error(e$validateDrainagePredictor(r, "numeric", NULL), "must be numeric")
+})
+
 testthat::test_that("training can bootstrap before classification with supplied standtype", {
   e <- drainageTestEnv()
   sim <- drainageTestInputs(e)
