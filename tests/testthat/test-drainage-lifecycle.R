@@ -256,7 +256,8 @@ testthat::test_that("training waits for classification and retains predictor cov
   e$fit_WB_VegBasedDrainageModel <- function(
     plotPoints,
     covariateMapList,
-    pixelDist
+    pixelDist,
+    blockKm
   ) {
     fitted <<- TRUE
     testthat::expect_identical(
@@ -314,7 +315,8 @@ testthat::test_that("training can bootstrap before classification with supplied 
   e$fit_WB_VegBasedDrainageModel <- function(
     plotPoints,
     covariateMapList,
-    pixelDist
+    pixelDist,
+    blockKm
   ) {
     testthat::expect_identical(
       names(covariateMapList),
@@ -495,6 +497,10 @@ testthat::test_that("a forward fit records provenance and reloads for prediction
   testthat::expect_match(record$training$plotChecksum, "^[a-f0-9]{64}$")
   testthat::expect_equal(c(record$training$nTrain, record$training$nTest), c(28, 12))
   testthat::expect_equal(sum(record$validation$heldOut$table), 12)
+  testthat::expect_identical(record$validation$split, "random stratified (not spatial)")
+  testthat::expect_match(record$validation$fallbackReason, "No contiguous block split")
+  testthat::expect_equal(record$training$nExcluded, 0)
+  testthat::expect_equal(sum(record$training$extraction$summary$substituted), 0)
   testthat::expect_identical(record$software$packages[["caret"]], as.character(utils::packageVersion("caret")))
   testthat::expect_error(e$.inputObjects(sim), "output already exists")
 

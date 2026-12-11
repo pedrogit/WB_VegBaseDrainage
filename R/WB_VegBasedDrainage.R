@@ -1288,7 +1288,6 @@ mergeCANSISProvincialRasters <- function(files, vrtFile) {
 #' @param mapName CANSIS property identifier included in `CANSISMapToProcess`.
 #' @param plotAndPixelGroupArea SpatVector covering plots and simulation pixels,
 #'   used for province selection, cropping, and masking.
-#' @param plotAndPixelGroupAreaRast Target SpatRaster defining output geometry.
 #' @param CANSISMapToProcess CANSIS identifiers with exactly one `mapName` match.
 #' @param equivSoilGridsMaps Corresponding SoilGrids identifiers in the same order.
 #' @param destinationPath Existing directory for downloaded and processed files.
@@ -1299,7 +1298,8 @@ mergeCANSISProvincialRasters <- function(files, vrtFile) {
 #'   properties by 10, to match the expected CANSIS numeric scale. Cells missing
 #'   from both sources remain NA.
 #' @details May download soils/boundaries, writes rasters and a VRT, updates
-#'   caches, and emits progress messages. Uses bilinear resampling and shallow
+#'   caches, and emits progress messages. Keeps the CANSIS grid and bilinearly
+#'   aligns only the SoilGrids patch to that grid. Uses shallow
 #'   (0--5 cm) SoilGrids data with fixed regional coverage. Callers must ensure
 #'   property/unit compatibility. Existing floating-point SoilGrids outputs are
 #'   not overwritten on cache misses. The final cover operation is not cached
@@ -1308,7 +1308,6 @@ mergeCANSISProvincialRasters <- function(files, vrtFile) {
 getAndPatchCANSISSoilMap <- function(
   mapName,
   plotAndPixelGroupArea,
-  plotAndPixelGroupAreaRast,
   CANSISMapToProcess,
   equivSoilGridsMaps,
   destinationPath,
@@ -1318,7 +1317,7 @@ getAndPatchCANSISSoilMap <- function(
   # Identify the soil property and the provincial tiles needed for this area.
   varMapName <- paste0("WB_VBD_", mapName, "Map") # e.g. WB_VBD_clayMap
   message(
-    "Downloading/merging/cropping/reprojecting/resampling and masking ",
+    "Downloading, merging, cropping and masking ",
     varMapName,
     "..."
   )
@@ -1364,23 +1363,22 @@ getAndPatchCANSISSoilMap <- function(
   )
   mergedCansis <- mergeCANSISProvincialRasters(provFiles, vrtFile = vrtFile)
 
-  # Align and mask CANSIS to the study grid, caching the prepared result.
+  # Keep the CANSIS lattice and a separate output from the former study-grid product.
   postProcessedPath <- file.path(
     destinationPath,
-    paste0("CANSIS_", mapName, nameEnd, "_postProcessed", ext)
+    paste0("CANSIS_", mapName, nameEnd, "_native", ext)
   )
   rast <- Cache(
     postProcess,
     mergedCansis,
     cropTo = plotAndPixelGroupArea,
-    projectTo = plotAndPixelGroupAreaRast,
     maskTo = plotAndPixelGroupArea,
     writeTo = postProcessedPath,
     method = "bilinear",
     cachePath = cachePath,
     userTags = c(
       userTags,
-      paste0("CANSIS_", mapName, nameEnd, "_postProcessed", ext),
+      paste0("CANSIS_", mapName, nameEnd, "_native", ext),
       paste(provinces, collapse = "_")
     ),
     overwrite = TRUE
@@ -1426,16 +1424,16 @@ getAndPatchCANSISSoilMap <- function(
     SGMapName,
     "..."
   )
-  # Align SoilGrids to the same grid and mask as CANSIS.
+  # Align the patch to CANSIS rather than resampling the primary source.
   patchRast <- Cache(
     postProcess,
     sgrast,
     cropTo = plotAndPixelGroupArea,
-    projectTo = plotAndPixelGroupAreaRast,
+    projectTo = rast,
     maskTo = plotAndPixelGroupArea,
     writeTo = file.path(
       destinationPath,
-      paste0("SoilGrids_", SGMapName, "_0-5cm_mean_postProcessed_float32.tif")
+      paste0("SoilGrids_", SGMapName, "_0-5cm_mean_cansis_grid_float32.tif")
     ),
     method = "bilinear",
     datatype = "FLT4S",
@@ -1468,23 +1466,48 @@ getAndPatchCANSISSoilMap <- function(
 ##############################################################################
 # Fit the drainage model with plot data points
 ##############################################################################
+#' Find the nearest valid cell within a native-grid pixel radius
+#' @param raster Single-layer predictor SpatRaster on its original grid.
+#' @param cell Index of the missing cell containing the plot.
+#' @param radius Maximum center-to-center distance in pixels, scaled by the
+#'   separate row and column resolutions of the raster.
+#' @return Replacement cell index or NA; ties use the lowest cell index.
+nearestDrainageCell <- function(raster, cell, radius) {
+  # Enumerate just the local window, then discard cells outside the circle.
+  rc <- terra::rowColFromCell(raster, cell)[1L, ]
+  span <- floor(radius)
+  rows <- seq.int(max(1, rc[1L] - span), min(nrow(raster), rc[1L] + span))
+  cols <- seq.int(max(1, rc[2L] - span), min(ncol(raster), rc[2L] + span))
+  d2 <- as.vector(outer((rows - rc[1L])^2, (cols - rc[2L])^2, `+`))
+  cells <- as.vector(outer((rows - 1) * ncol(raster), cols, `+`))
+  eligible <- d2 > 0 & d2 <= radius^2
+  cells <- cells[eligible][order(d2[eligible], cells[eligible])]
+  if (!length(cells)) return(NA_real_)
+  value <- terra::extract(raster, cells)[[1L]]
+  valid <- if (is.numeric(value)) is.finite(value) else !is.na(value)
+  cells[which(valid)[1L]]
+}
+
 #' Extract named drainage predictors at plot locations
 #'
-#' @param plotPoints Point SpatVector with a CRS compatible with the rasters.
+#' @param plotPoints Point SpatVector with a defined CRS.
 #' @param covariateMapList Uniquely named list of single-layer SpatRasters;
 #'   list names determine the output predictor columns.
-#' @param pixelDist Search radius in pixels, default 0, multiplied by each
-#'   raster's mean cell resolution to obtain its coordinate-unit search radius.
+#' @param pixelDist Finite nonnegative maximum search distance in native pixels
+#'   from a missing cell to a valid cell; default 0 disables substitution.
+#' @param diagnostics Logical; if TRUE, return points and per-predictor
+#'   substitution records and counts instead of just points.
 #' @return Point SpatVector with predictor attributes added or replaced.
-#'   Missing results remain NA; no rows are removed.
+#'   With diagnostics, a list with `points`, `substitutions` (input row, cells,
+#'   and distances), and `summary` (counts). Missing values remain NA.
 #' @details Uses bilinear extraction for numeric rasters and simple cell lookup
 #'   for categorical rasters to retain labels instead of interpolating codes.
-#'   Stops for invalid names, layer counts, or unexpected extraction shapes.
-#'   Does not explicitly reproject inputs or validate `pixelDist`.
+#'   Projects the points, never the raster. No substitution outside its extent.
 extractDrainagePredictors <- function(
   plotPoints,
   covariateMapList,
-  pixelDist = 0
+  pixelDist = 0,
+  diagnostics = FALSE
 ) {
   # Require stable predictor names before adding attributes to the plots.
   predictorNames <- names(covariateMapList)
@@ -1496,31 +1519,151 @@ extractDrainagePredictors <- function(
   ) {
     stop("Covariate maps must have unique, nonempty predictor names.")
   }
+  if (!is.numeric(pixelDist) || length(pixelDist) != 1L ||
+      !is.finite(pixelDist) || pixelDist < 0) {
+    stop("searchDistInPixelNb must be finite and nonnegative.")
+  }
+  if (!inherits(plotPoints, "SpatVector") || terra::geomtype(plotPoints) != "points" ||
+      !nrow(plotPoints) || !nzchar(terra::crs(plotPoints))) {
+    stop("Drainage training needs nonempty point locations with a defined CRS.")
+  }
+  substitutions <- summaries <- setNames(vector("list", length(predictorNames)), predictorNames)
   # Extract one layer at a time so each model column has a clear source.
   for (predictor in predictorNames) {
     raster <- covariateMapList[[predictor]]
-    if (is.null(raster) || terra::nlyr(raster) != 1L) {
+    if (!inherits(raster, "SpatRaster") || terra::nlyr(raster) != 1L) {
       stop("Expected one raster layer for predictor: ", predictor)
     }
-    # File-backed layer names are not part of the model's predictor schema.
-    names(raster) <- predictor
-    # Preserve category labels and scale the search radius to the raster resolution.
-    extracted <- terra::extract(
-      raster,
-      plotPoints,
-      method = if (is.factor(raster)) "simple" else "bilinear",
-      search_radius = pixelDist * mean(terra::res(raster)),
-      ID = FALSE
-    )
-    if (
-      !predictor %in% names(extracted) || nrow(extracted) != nrow(plotPoints)
-    ) {
-      stop("Unexpected extraction result for predictor: ", predictor)
+    if (!nzchar(terra::crs(raster))) stop("Undefined raster CRS for predictor: ", predictor)
+    points <- if (terra::same.crs(plotPoints, raster)) plotPoints else
+      terra::project(plotPoints, terra::crs(raster))
+    xy <- terra::crds(points)
+    if (nrow(xy) != nrow(plotPoints)) stop("Expected exactly one location per plot.")
+    cell <- terra::cellFromXY(raster, xy)
+
+    # Check the containing cell first: bilinear extraction can otherwise fill a
+    # blank cell implicitly, without honoring the substitution limit.
+    direct <- terra::extract(raster, cell)[[1L]]
+    categorical <- is.factor(raster) || predictor %in% c("standtype", "ecoprov")
+    valid <- if (is.numeric(direct)) is.finite(direct) else !is.na(direct)
+    values <- direct
+    values[!valid] <- NA
+    if (!categorical && any(valid)) {
+      interpolated <- terra::extract(raster, xy[valid, , drop = FALSE], method = "bilinear")[[1L]]
+      rows <- which(valid)[is.finite(interpolated)]
+      values[rows] <- interpolated[is.finite(interpolated)]
     }
-    # Keep only the measurement, not optional distance/cell diagnostic columns.
-    plotPoints[[predictor]] <- extracted[[predictor]]
+
+    # Substitute only within the configured radius and retain the original labels.
+    rows <- if (pixelDist >= 1) which(!valid & !is.na(cell)) else integer()
+    replacement <- vapply(cell[rows], function(i) nearestDrainageCell(raster, i, pixelDist), numeric(1L))
+    rows <- rows[!is.na(replacement)]
+    replacement <- replacement[!is.na(replacement)]
+    distanceM <- distancePixels <- numeric()
+    if (length(rows)) {
+      values[rows] <- terra::extract(raster, replacement)[[1L]]
+      if (diagnostics) {
+        target <- terra::xyFromCell(raster, replacement)
+        offset <- terra::rowColFromCell(raster, replacement) - terra::rowColFromCell(raster, cell[rows])
+        distancePixels <- sqrt(rowSums(offset^2))
+        distanceM <- terra::distance(points[rows, ], terra::vect(target, crs = terra::crs(raster)),
+                                     pairwise = TRUE, unit = "m")
+      }
+    }
+    plotPoints[[predictor]] <- values
+    if (diagnostics) {
+      substitutions[[predictor]] <- data.frame(
+        plotRow = rows, originalCell = cell[rows], replacementCell = replacement,
+        distancePixels = distancePixels, distanceMetres = distanceM)
+      summaries[[predictor]] <- data.frame(
+        predictor = predictor, substituted = length(rows), missing = sum(is.na(values)),
+        outside = sum(is.na(cell)), maxDistanceMetres = if (length(rows)) max(distanceM) else NA_real_)
+    }
+  }
+  if (diagnostics) {
+    return(list(points = plotPoints, substitutions = substitutions, summary = do.call(rbind, summaries)))
   }
   plotPoints
+}
+
+#' Split complete drainage plots into geographic training and test sets
+#' @param points Complete plot locations in input row order, as a SpatVector.
+#' @param response Two-class drainage factor in the same row order.
+#' @param blockKm Positive square block width in kilometres.
+#' @return List with training and test indices, block IDs, and a fallback
+#'   reason (NULL if spatial). May use RNG for the stratified random fallback.
+#' @details Uses fixed-origin EPSG:3978 blocks and chooses a contiguous side
+#'   of a north/south or east/west cut near 30% of each class. Requires at
+#'   least five training and two testing plots per class.
+drainageValidationSplit <- function(points, response, blockKm) {
+  if (!is.numeric(blockKm) || length(blockKm) != 1L || !is.finite(blockKm) ||
+      blockKm <= 0 || !is.finite(blockKm * 1000)) {
+    stop("validationBlockKm must be finite and positive.")
+  }
+  counts <- table(response)
+  if (length(counts) != 2L || any(counts < 7L)) {
+    stop("Drainage validation requires at least seven complete plots per drainage class.")
+  }
+  # Use a fixed metre-based grid so coordinate systems and row order do not set the blocks.
+  xy <- terra::crds(terra::project(points, "EPSG:3978"))
+  if (nrow(xy) != length(response) || any(!is.finite(xy))) {
+    stop("Drainage plot locations could not be projected for spatial validation.")
+  }
+  grid <- floor(xy / (blockKm * 1000))
+  block <- paste(grid[, 1L], grid[, 2L], sep = ":")
+  indices <- seq_along(response)
+  best <- integer()
+  score <- Inf
+  # Compare cuts on either axis and use the feasible side closest to 30% per class.
+  for (axis in 1:2) {
+    for (edge in head(sort(unique(grid[, axis])), -1L)) {
+      for (side in list(grid[, axis] <= edge, grid[, axis] > edge)) {
+        testCounts <- table(response[side])
+        fraction <- testCounts / counts
+        if (any(testCounts < 2L | counts - testCounts < 5L) ||
+            sum(side) / length(side) < 0.15 || sum(side) / length(side) > 0.5) next
+        loss <- sum((fraction - 0.3)^2)
+        if (loss < score) {
+          best <- indices[side]
+          score <- loss
+        }
+      }
+    }
+  }
+  reason <- NULL
+  if (!length(best)) {
+    reason <- "No contiguous block split held out 15–50% of plots with at least five training and two test plots per class."
+    # Bound stratified counts explicitly, including for small classes.
+    best <- sort(unlist(lapply(split(indices, response), function(i) {
+      sample(i, min(length(i) - 5L, max(2L, floor(0.3 * length(i)))))
+    }), use.names = FALSE))
+  }
+  list(train = setdiff(indices, best), test = best, block = block, fallback = reason)
+}
+
+#' Build grouped tuning folds when the training blocks support both classes
+#' @param block Character block IDs for training rows only.
+#' @param response Two-level factor of observed training classes.
+#' @return Named list of caret training indices, or NULL if no suitable folds
+#'   were found. Uses the caller's RNG state.
+drainageTuningFolds <- function(block, response) {
+  blocks <- sort(unique(block))
+  indices <- seq_along(response)
+  if (length(blocks) < 2L) return(NULL)
+  # Try grouping whole blocks into up to five folds; never split a block to balance classes.
+  for (k in seq.int(min(5L, length(blocks)), 2L, by = -1L)) {
+    for (attempt in seq_len(50L)) {
+      group <- match(block, sample(blocks))
+      fold <- (group - 1L) %% k + 1L
+      valid <- vapply(seq_len(k), function(i) {
+        all(table(response[fold == i]) >= 2L) && all(table(response[fold != i]) >= 2L)
+      }, logical(1))
+      if (all(valid)) {
+        return(setNames(lapply(seq_len(k), function(i) indices[fold != i]), paste0("Fold", seq_len(k))))
+      }
+    }
+  }
+  NULL
 }
 
 #' Fit and evaluate the drainage random-forest classifier
@@ -1529,26 +1672,24 @@ extractDrainagePredictors <- function(
 #'   using valid class names, and optional `X` and `plot` identifiers.
 #' @param covariateMapList Named list of single-layer predictor SpatRasters
 #'   accepted by `extractDrainagePredictors()`; names become model columns.
-#' @param pixelDist Extraction search radius in pixels, default 0; see
-#'   `extractDrainagePredictors()` for conversion to coordinate units.
+#' @param pixelDist Extraction search radius in native pixels, default 0.
+#' @param blockKm Positive width of square validation blocks in km, default 50.
 #' @return Fitted caret `train` object for random-forest classification, with
-#'   training provenance in its `drainageProvenance` attribute. Other plot
-#'   attributes except `X` and `plot` also enter the model formula.
-#' @details Removes rows missing named predictors or response, then partitions
-#'   approximately 70 percent for training and 30 percent for testing. Uses
-#'   repeated cross-validation (five repeats), down-sampling, class probabilities,
-#'   and tuneLength = 10. Adequate observations in both classes are assumed;
-#'   sample sizes are not explicitly checked. Resets the global random seed to
+#'   training provenance in its `drainageProvenance` attribute. Only named
+#'   raster predictors and an optional supplied stand type enter the formula.
+#' @details Excludes incomplete plots, holds out geographic blocks where feasible,
+#'   and tunes using grouped folds when feasible. Records any random fallback.
+#'   Uses down-sampling, class probabilities, and tuneLength = 10. Resets the global random seed to
 #'   1990 for splitting and again for training, updates the model cache, and
 #'   prints the model, test-set confusion matrix, and variable importance.
 #'   Removed rows trigger writing/overwriting `plotPointsRemoved.shp` under
 #'   `getPaths()$output`. Requires that path helper and caret/reproducible/terra
-#'   helpers on the search path. Metrics are diagnostics, not proof of scientific
-#'   accuracy or spatial generalization; the split ignores spatial dependence.
+#'   helpers on the search path. Metrics describe the tested plots and areas only.
 fit_WB_VegBasedDrainageModel <- function(
   plotPoints,
   covariateMapList,
-  pixelDist = 0
+  pixelDist = 0,
+  blockKm = 50
 ) {
   # Attach raster predictors to the observed drainage plots.
   nbPlotPoints <- nrow(plotPoints)
@@ -1556,66 +1697,32 @@ fit_WB_VegBasedDrainageModel <- function(
     list(crs = terra::crs(plotPoints), points = as.data.frame(plotPoints, geom = "WKT")),
     algo = "sha256"
   )
-  message(
-    "Fitting a model using the plot points provided in the data folder (n=",
-    nbPlotPoints,
-    "), soil (clay, silt, "
-  )
-  message(
-    "sand and bulked density), aspect, downslope distance to water, ecoprovince and TWI maps..."
-  )
-  message(
-    "------------------------------------------------------------------------------"
-  )
-  plotPoints <- extractDrainagePredictors(
+  message("Extracting drainage predictors for ", nbPlotPoints, " plots on native grids.")
+  extraction <- extractDrainagePredictors(
     plotPoints,
     covariateMapList,
-    pixelDist
+    pixelDist,
+    diagnostics = TRUE
   )
-  message(
-    "------------------------------------------------------------------------------"
-  )
+  plotPoints <- extraction$points
+  print(extraction$summary, row.names = FALSE)
 
   # Train only on plots with complete predictors and response.
-  modelData <- as.data.frame(plotPoints)
-  varToKeep <- names(covariateMapList)
-  if ("drainage" %in% names(plotPoints)) {
-    varToKeep <- c(varToKeep, "drainage")
+  if (!"drainage" %in% names(plotPoints)) stop("Drainage training plots must include a drainage response.")
+  varToKeep <- unique(c(names(covariateMapList), intersect("standtype", names(plotPoints)), "drainage"))
+  modelData <- as.data.frame(plotPoints)[, varToKeep, drop = FALSE]
+  response <- gsub("-", ".", as.character(modelData$drainage), fixed = TRUE)
+  classes <- c("poorly.drained", "well.drained")
+  if (any(!is.na(response) & !response %in% classes)) {
+    stop("Drainage response must be poorly-drained or well-drained.")
   }
-  keeps <- complete.cases(modelData[, varToKeep])
-  modelData <- modelData[keeps, ]
+  modelData$drainage <- factor(response, levels = classes)
+  keeps <- complete.cases(modelData)
+  modelData <- modelData[keeps, , drop = FALSE]
 
   # Save excluded plot locations so missing coverage can be investigated.
   if (nrow(modelData) < nbPlotPoints) {
-    message(
-      "------------------------------------------------------------------------------"
-    )
-    message(
-      "WARNING: Removed ",
-      nbPlotPoints - nrow(modelData),
-      " plot points where "
-    )
-    message("covariates could not be extracted. n went from ", nbPlotPoints)
-    message(
-      " to ",
-      nrow(modelData),
-      ". To fix this, make sure plot points fall "
-    )
-    message(
-      "into soil and sim$WB_HartJohnstoneForestClassesMap combined extents "
-    )
-    message(
-      "and into pixels having values (not NA) or increase the value of the "
-    )
-    message("\"searchDistInPixelNb\" parameter...")
-    message(
-      "Point removed (",
-      paste(as.character(modelData[!keeps, "plot"]), collapse = ", "),
-      ") were saved to a shapefile in the output folder (plotPointsEliminated.shp)"
-    )
-    message(
-      "------------------------------------------------------------------------------"
-    )
+    message("Excluded ", sum(!keeps), " plots with missing predictors or drainage; locations saved to plotPointsRemoved.shp.")
     writeVector(
       plotPoints[!keeps, ],
       file.path(getPaths()$output, "plotPointsRemoved.shp"),
@@ -1623,38 +1730,36 @@ fit_WB_VegBasedDrainageModel <- function(
     )
   }
 
-  # Exclude identifiers so they cannot become model predictors.
-  modelData <- modelData[, !(names(modelData) %in% c("X", "plot"))]
-
-  # Convert the standtype from factor to numeric so the model recognize the standtype raster values
-  #modelData$standtype <- as.integer(modelData$standtype)
-
-  # Keep a repeatable, class-stratified test split outside model training.
+  # Keep geographic test blocks out of tuning and model fitting.
   seed <- 1990L
   rngKind <- RNGkind()
   set.seed(seed)
-  inTraining <- caret::createDataPartition(
-    modelData$drainage,
-    p = 0.7,
-    list = FALSE
-  )
-  trainSet <- modelData[inTraining, ]
-  testSet <- modelData[-inTraining, ]
+  split <- drainageValidationSplit(plotPoints[keeps, ], modelData$drainage, blockKm)
+  splitMethod <- if (is.null(split$fallback)) "spatial block holdout" else "random stratified (not spatial)"
+  if (!is.null(split$fallback)) message("Spatial holdout unavailable; using a random split. ", split$fallback)
+  trainSet <- modelData[split$train, , drop = FALSE]
+  testSet <- modelData[split$test, , drop = FALSE]
   message(
     "Plot points (n=",
     nrow(modelData),
-    ") were split between training (n=",
+    ") used ", splitMethod, ": training (n=",
     nrow(trainSet),
     ") and test (n=",
     nrow(testSet),
     ")..."
   )
 
-  # Tune with repeated cross-validation and down-sample classes within resampling.
+  # Prefer spatial tuning folds within the training partition only.
+  set.seed(seed)
+  folds <- drainageTuningFolds(split$block[split$train], trainSet$drainage)
+  tuningFallback <- if (is.null(folds)) "Could not form grouped tuning folds with at least two plots per class in each partition." else NULL
+  if (!is.null(tuningFallback)) message("Spatial tuning unavailable; using random cross-validation. ", tuningFallback)
   set.seed(seed)
   fitControl <- caret::trainControl(
-    method = "repeatedcv",
-    repeats = 5,
+    method = if (is.null(folds)) "repeatedcv" else "cv",
+    number = if (is.null(folds)) min(5L, floor(min(table(trainSet$drainage)) / 2)) else length(folds),
+    repeats = if (is.null(folds)) 5L else NA,
+    index = folds,
     sampling = "down",
     summaryFunction = twoClassSummary,
     classProbs = TRUE
@@ -1668,6 +1773,7 @@ fit_WB_VegBasedDrainageModel <- function(
     data = trainSet,
     method = "rf", # "rf" = random forest or "xgbTree" = boosted regression trees,
     # See topepo.github.io/caret for more model tags that can be used here
+    metric = "ROC",
     trControl = fitControl,
     tuneLength = 10,
     verbose = FALSE,
@@ -1708,7 +1814,10 @@ fit_WB_VegBasedDrainageModel <- function(
       nPlots = nbPlotPoints,
       nTrain = nrow(trainSet),
       nTest = nrow(testSet),
+      nExcluded = sum(!keeps),
       searchRadiusPixels = pixelDist,
+      extraction = list(summary = extraction$summary, substitutions = extraction$substitutions,
+                        excludedRows = which(!keeps)),
       seed = seed,
       rngKind = rngKind
     ),
@@ -1716,8 +1825,15 @@ fit_WB_VegBasedDrainageModel <- function(
       packages, function(pkg) as.character(utils::packageVersion(pkg)), character(1)
     ), packages)),
     validation = list(
-      split = "70/30 random stratified (not spatial)",
+      split = splitMethod,
+      fallbackReason = split$fallback,
+      blockKm = blockKm,
+      blockCRS = "EPSG:3978",
+      blocks = data.frame(plotRow = which(keeps), block = split$block,
+                          partition = ifelse(seq_len(nrow(modelData)) %in% split$test, "test", "train")),
+      classCounts = list(train = table(trainSet$drainage), test = table(testSet$drainage)),
       heldOut = heldOut,
+      tuningFallbackReason = tuningFallback,
       resampling = drainageModel$control[c("method", "number", "repeats", "sampling")],
       tuningResults = drainageModel$results,
       bestTune = drainageModel$bestTune

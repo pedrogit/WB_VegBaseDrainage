@@ -29,8 +29,10 @@ defineModule(sim, list(
                     "Positive integer worker count for drainage prediction; 1 uses the main R process."),
     defineParameter("WB_VegBasedDrainageTimeStep", "numeric", NA_real_, NA, NA,
                     "Simulation time at which the drainage map is regenerated."),
-    defineParameter("searchDistInPixelNb", "numeric", 1, NA, NA,
-                    "Distance, in number of pixel, to search for \"with value\" covariate values when plot points fall into NA pixels.")
+    defineParameter("searchDistInPixelNb", "numeric", 1, 0, NA,
+                    "Maximum distance in native pixels from a missing cell to a replacement cell; 0 disables substitution."),
+    defineParameter("validationBlockKm", "numeric", 50, 0, NA,
+                    "Positive side length in km of drainage validation blocks on the Canada Atlas Lambert grid.")
   ),
   inputObjects = rbind(
     expectsInput(objectName = "WB_HartJohnstoneForestClassesMap",
@@ -164,7 +166,8 @@ fitDrainageModelIfReady <- function(sim, allowDefer = FALSE) {
     maps$standtype <- canonicalDrainageForest(maps$standtype)
   sim$WB_VegBasedDrainageModel <- fit_WB_VegBasedDrainageModel(
     plotPoints = sim$plotPoints, covariateMapList = maps,
-    pixelDist = P(sim)$searchDistInPixelNb)
+    pixelDist = P(sim)$searchDistInPixelNb,
+    blockKm = if (is.null(P(sim)$validationBlockKm)) 50 else P(sim)$validationBlockKm)
   if (is.null(sim$WB_VegBasedDrainageModel)) stop("Drainage model fitting returned no model.")
   outputPath <- if (isTRUE(P(sim)$reuseSavedModel)) {
     sharedDrainageModelPath()
@@ -342,8 +345,7 @@ reComputeDrainageMap <- function(sim) {
   # mapView(plotAndPixelGroupArea)
   # writeVector(plotAndPixelGroupArea, file.path(getPaths()$cache, "plotAndPixelGroupArea.shp"), overwrite = TRUE)
   
-  # Create a raster with the merged area so projectTo does not crop it
-  # see https://github.com/PredictiveEcology/reproducible/issues/431
+  # Ecoprovince starts as polygons and needs a raster template covering both areas.
   plotAndPixelGroupAreaRast <- terra::extend(baseRast, plotAndPixelGroupArea)
   
   
@@ -376,7 +378,7 @@ reComputeDrainageMap <- function(sim) {
     
     message("##############################################################################")   
     message("MRDEMMap not supplied.")   
-    message("Downloading/cropping/reprojecting/resampling/masking medium resolution ")
+    message("Downloading/cropping/masking medium resolution ")
     message("MRDEM dem (80GB) to union of studyarea and a 100km buffer around buffered plot points...")
     
     # message("------------------------------------------------------------------------------")   
@@ -391,7 +393,13 @@ reComputeDrainageMap <- function(sim) {
     # 
     # message("------------------------------------------------------------------------------")   
     # message("Projecting and masking MRDEM...")
-    plotAndPixelGroupAreaDemPath <- file.path(getPaths()$cachePath, "plotAndPixelGroupAreaDem.tif")
+    # Keep native-grid terrain files separate from the previous prepared DEM and derivatives.
+    terrainOutputDir <- file.path(getPaths()$cachePath, "nativeMRDEM")
+    if (!dir.exists(terrainOutputDir) &&
+        !dir.create(terrainOutputDir, recursive = TRUE, showWarnings = FALSE)) {
+      stop("Cannot create the native-grid MRDEM cache directory: ", terrainOutputDir)
+    }
+    plotAndPixelGroupAreaDemPath <- file.path(terrainOutputDir, "plotAndPixelGroupAreaDem.tif")
     # sim$MRDEMMap <- Cache(
     #   postProcess,
     #   from = croppedDEMPath,
@@ -416,8 +424,6 @@ reComputeDrainageMap <- function(sim) {
           sourceFingerprint = sourceFingerprint,
           processingVersion = localDEMProcessingVersion(),
           cropTo = plotAndPixelGroupArea,
-          projectTo = plotAndPixelGroupAreaRast,
-          align_only = TRUE,
           maskTo = plotAndPixelGroupArea,
           method = "bilinear",
           writeTo = plotAndPixelGroupAreaDemPath,
@@ -430,8 +436,6 @@ reComputeDrainageMap <- function(sim) {
         reproducible::postProcessTo,
         from = terra::rast(localDem),
         cropTo = plotAndPixelGroupArea,
-        projectTo = plotAndPixelGroupAreaRast,
-        align_only = TRUE,
         maskTo = plotAndPixelGroupArea,
         method = "bilinear",
         writeTo = plotAndPixelGroupAreaDemPath,
@@ -448,8 +452,6 @@ reComputeDrainageMap <- function(sim) {
         destinationPath = getPaths()$cachePath,
         fun = terra::rast,
         cropTo = plotAndPixelGroupArea,
-        projectTo = plotAndPixelGroupAreaRast,
-        align_only = TRUE,
         maskTo = plotAndPixelGroupArea,
         method = "bilinear",
         writeTo = plotAndPixelGroupAreaDemPath,
@@ -460,7 +462,6 @@ reComputeDrainageMap <- function(sim) {
       )
     }
     terrainCacheInput <- sim$MRDEMMap
-    terrainOutputDir <- getPaths()$cachePath
   }
 
   ##############################################################################
@@ -564,7 +565,6 @@ reComputeDrainageMap <- function(sim) {
         getAndPatchCANSISSoilMap(
           mapName = mapName,
           plotAndPixelGroupArea = plotAndPixelGroupArea,
-          plotAndPixelGroupAreaRast = plotAndPixelGroupAreaRast,
           equivSoilGridsMaps = equivSoilGridsMaps,
           CANSISMapToProcess = CANSISMapToProcess,
           destinationPath = getPaths()$cache,
@@ -642,9 +642,8 @@ reComputeDrainageMap <- function(sim) {
   #
   #   - sim$EcoProvincesMap
   #
-  #   All maps were first cropped to the merged area of the plot data and the
-  #   sim$WB_HartJohnstoneForestClassesMap. after fitting the model with the 
-  #   plotPoints, they are cropped back to the study area.
+  #   Prepared maps retain plot coverage until fitting; only prediction aligns
+  #   them to the study-area forest grid.
   #
   ##############################################################################
 

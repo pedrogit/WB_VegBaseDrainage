@@ -21,5 +21,6 @@ testthat::test_that("local-only DEM preparation uses the explicit module cache",
   testthat::expect_identical(call$from, quote(terra::rast(localDem)))
   testthat::expect_identical(call$cachePath, quote(getPaths()$cachePath))
   testthat::expect_identical(call$writeTo, quote(plotAndPixelGroupAreaDemPath))
+  testthat::expect_null(call$projectTo)
   testthat::expect_identical(call$method, "bilinear")
 })
