@@ -665,6 +665,33 @@ drainagePredictorMaps <- function() {
 ##############################################################################
 # Function to read and clean the plot data used to fit the WB_VegBasedDrainageModel
 ##############################################################################
+#' Match source plot stand types to model labels
+#'
+#' @param standtype Character vector or factor of source stand types.
+#' @return Factor in forest-class order. Missing values remain missing;
+#'   unrecognized labels raise an error.
+recodeDrainagePlotStandtype <- function(standtype) {
+  # Strip drainage prefixes so the predictor cannot reveal the response.
+  source <- sub("^(Poorly-drained|Well-drained) ", "", as.character(standtype))
+
+  # Look up labels directly, independent of which factor levels are present.
+  modelLabels <- c(
+    deciduous = "deci",
+    "deciduous-conifer mix" = "mixed",
+    "conifer mix" = "conimix",
+    "jack pine" = "jackpine",
+    larch = "larch",
+    spruce = "spruce",
+    "non-forest" = "nonforested"
+  )
+  unknown <- unique(source[!is.na(source) & !source %in% names(modelLabels)])
+  if (length(unknown)) {
+    stop("Unrecognized plot standtype label(s): ", paste(shQuote(unknown), collapse = ", "),
+         call. = FALSE)
+  }
+  factor(unname(modelLabels[source]), levels = unname(modelLabels))
+}
+
 #' Read and standardize drainage training plots
 #'
 #' @param plotFile CSV path with `Longitude`, `Latitude`, `standtype`, and any
@@ -672,19 +699,17 @@ drainagePredictorMaps <- function() {
 #' @param crs Target coordinate reference system accepted by `terra::project()`.
 #' @return Point SpatVector projected to `crs`, with character attributes made
 #'   factors, syntactically valid factor levels, and recoded stand types.
-#' @details Reads the CSV. Removes Well-drained/Poorly-drained prefixes, then
-#'   assumes the legacy ordering of standtype factor levels in the bundled data.
-#'   This is not a general label-based lookup; missing or unrecognized stand
-#'   types can become NA. Requires terra functions on the search path.
+#' @details Strips drainage prefixes from stand types before matching by label.
+#'   Missing stand types remain missing; unrecognized labels raise an error.
 getAndcleanPlotData <- function(plotFile, crs) {
   # Read the source attributes before standardizing training categories.
   plotDF <- read.csv(plotFile)
 
-  # Remove drainage information so stand type does not reveal the response.
-  if ("standtype" %in% names(plotDF)) {
-    plotDF$standtype <- sub("Poorly-drained ", "", plotDF$standtype)
-    plotDF$standtype <- sub("Well-drained ", "", plotDF$standtype)
+  # Recode the source labels before converting the other text attributes.
+  if (!"standtype" %in% names(plotDF)) {
+    stop("Drainage training CSV must include a standtype column.", call. = FALSE)
   }
+  plotDF$standtype <- recodeDrainagePlotStandtype(plotDF$standtype)
 
   # Make text attributes categorical with names accepted by model formulas.
   plotDF[] <- lapply(plotDF, function(col) {
@@ -696,30 +721,13 @@ getAndcleanPlotData <- function(plotFile, crs) {
     newCol
   })
 
-  # Match the legacy plot categories to the forest classifier's stand types.
-  labels <- c(
-    "deci",
-    "mixed",
-    "conimix",
-    "jackpine",
-    "larch",
-    "spruce",
-    "nonforested"
-  )
-  # levels = c(1L, 2L, 3L, 4L, 5L, 6L, 7L)
-  new_codes <- c(3L, 1L, 2L, 4L, 5L, 7L, 6L)[as.integer(plotDF$standtype)]
-
-  # Attach the model's labels to the recoded stand types.
-  # plotDF$standtype <- factor(new_codes, levels = 1:7, labels = terra::levels(plotDF$standtype))
-  plotDF$standtype <- factor(new_codes, levels = 1:7, labels = labels)
-
   # Locate plots from WGS84 coordinates, then project to the requested CRS.
-  plotPoints <- vect(
+  plotPoints <- terra::vect(
     plotDF,
     geom = c("Longitude", "Latitude"),
     crs = "EPSG:4326"
   ) # WGS84
-  plotPoints <- project(plotPoints, crs)
+  plotPoints <- terra::project(plotPoints, crs)
 
   return(plotPoints)
 }
