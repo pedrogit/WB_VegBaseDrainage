@@ -59,6 +59,7 @@ Racine, P., Caseiro Guilhem, A., Cumming, S.G. (2026) *WB_VegBasedDrainage: A Sp
 | `searchDistInPixelNb` | `numeric` | `1` | Maximum center-to-center distance in native pixels when substituting a missing cell. Set to `0` to disable substitutions. |
 | `validationBlockKm` | `numeric` | `50` | Positive side length in kilometres of the square blocks used for spatial validation. Applies only to new fits. |
 | `predictionWorkers` | `numeric` | `1` | Positive integer worker count for prediction. `1` uses the main R process; larger values start and stop a worker cluster per prediction event. Extra workers may be slower because of startup and data transfer overhead. |
+| `outputDrainageDiagnostics` | `logical` | `FALSE` | Add class-score and classification-ambiguity maps at each drainage update. The class map is unchanged. |
 | `MRDEMMode` | `character` | `"reuse"` | DEM source and verification policy: `"refresh"`, `"reuse"`, `"localOnly"`, `"localVerify"` or `"localTrusted"`. See below. |
 | `reuseSavedModel` | `logical` | `FALSE` | Use the shared model in the SpaDES input directory. Fit and save there only if the file is absent. |
 | `drainageModelInputPath` | `character` | `""` | Load an existing model RDS with training provenance instead of fitting. |
@@ -188,6 +189,16 @@ Missing soil layers are prepared from AAFC/CANSIS provincial 0–5 cm, 100 m soi
 | Output Object | Class | Description |
 | --- | --- | --- |
 | `WB_VegBasedDrainageMap` | `SpatRast` | Raster map classified into `2` drainage classes (`1` = poorly-drained, `2` = well-drained). |
+| `WB_VegBasedDrainageProbabilityMap` | `SpatRaster` | Optional two-layer map of model class scores: `poorly.drained` and `well.drained`. |
+| `WB_VegBasedDrainageAmbiguityMap` | `SpatRaster` | Optional single-layer map of `1 - abs(poorly.drained - well.drained)`. A value near 1 means the class scores are close; 0 means all support is for one class. |
+
+To enable both diagnostic maps without changing inputs or downstream behavior, set
+`params$WB_VegBasedDrainage$outputDrainageDiagnostics <- TRUE` before `simInit()`.
+The maps share the drainage class grid and missing-cell mask. The extra prediction
+pass requires a classifier that returns both named class scores. The maps are
+simulation objects, not automatically exported files. Ambiguity is not a
+calibrated error probability, an extrapolation flag, or a measure of lichen
+biomass uncertainty.
 
 The fitted model is stored as `sim$WB_VegBasedDrainageModel` but is not declared as a module output.
 

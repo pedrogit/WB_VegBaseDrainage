@@ -174,7 +174,7 @@ processFingerprintedDEM <- function(
   reproducible::postProcessTo(from = terra::rast(rawToChar(sourcePathRaw)), ...)
 }
 
-#' Predict drainage classes on the current forest grid
+#' Predict drainage classes and optional diagnostics on the current forest grid
 #'
 #' @param WB_VegBasedDrainageModel Fitted caret or randomForest classifier with
 #'   named, raster-backed predictors.
@@ -189,8 +189,12 @@ processFingerprintedDEM <- function(
 #' @param WB_VBD_BDMap Single-layer bulk-density SpatRaster in the training units.
 #' @param EcoProvincesMap Single-layer ecoprovince SpatRaster with training codes.
 #' @param predictionWorkers Finite positive integer process count, default 1.
+#' @param outputDrainageDiagnostics Logical flag, default FALSE. If TRUE,
+#'   also predict the two named class scores and their inverse margin.
 #' @return Factor SpatRaster named `drainage`: 1 = poorly.drained,
-#'   2 = well.drained, and NA where predictors are missing.
+#'   2 = well.drained, and NA where predictors are missing. With diagnostics
+#'   enabled, returns a list with `classMap`, a two-layer `probabilityMap`, and
+#'   a single-layer `ambiguityMap`, all on the same grid with the same mask.
 #' @details Only predictors used by the model are required; omitted layers default
 #'   to NULL. Required grids must match the forest grid. Missing layers, unknown
 #'   categories, conflicting declared units and infinite values fail before
@@ -199,7 +203,8 @@ processFingerprintedDEM <- function(
 #'   Multiple workers start a temporary cluster using the current library paths
 #'   and caret/randomForest; the cluster is stopped on exit. Raster operations
 #'   may use temporary files. Random-forest vote ties may consume random numbers;
-#'   deterministic tie handling is not enforced.
+#'   deterministic tie handling is not enforced. The extra prediction pass
+#'   preserves the main process's RNG seed after the class prediction.
 computeDrainageMap <- function(
   WB_VegBasedDrainageModel,
   HJForestClassesMap,
@@ -211,7 +216,8 @@ computeDrainageMap <- function(
   WB_VBD_SiltMap = NULL,
   WB_VBD_BDMap = NULL,
   EcoProvincesMap = NULL,
-  predictionWorkers = 1L
+  predictionWorkers = 1L,
+  outputDrainageDiagnostics = FALSE
 ) {
   # Check the model and worker count before preparing predictor layers.
   predictionWorkers <- validatePredictionWorkers(predictionWorkers)
@@ -279,7 +285,46 @@ computeDrainageMap <- function(
 
   # Use the output layer name expected by the coupled simulation.
   names(WB_VegBasedDrainageMap) <- "drainage"
-  return(WB_VegBasedDrainageMap)
+  if (!isTRUE(outputDrainageDiagnostics)) return(WB_VegBasedDrainageMap)
+
+  # Keep the optional pass from altering the random stream used by later events.
+  seed <- get0(".Random.seed", envir = .GlobalEnv, inherits = FALSE)
+  on.exit({
+    if (!is.null(seed)) {
+      assign(".Random.seed", seed, envir = .GlobalEnv)
+    } else if (exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE)) {
+      rm(".Random.seed", envir = .GlobalEnv)
+    }
+  }, add = TRUE)
+
+  # Fix the layer count even for blocks with one or zero complete cells.
+  probabilityMap <- terra::predict(
+    predictors, WB_VegBasedDrainageModel, fun = predictDrainageClassScores,
+    na.rm = TRUE, index = 1:2, cores = workers, cpkgs = c("caret", "randomForest")
+  )
+  names(probabilityMap) <- c("poorly.drained", "well.drained")
+  probabilityMap <- terra::mask(probabilityMap, WB_VegBasedDrainageMap)
+  # A smaller gap indicates a closer call, not a higher measured error rate.
+  ambiguityMap <- 1 - abs(probabilityMap[[1]] - probabilityMap[[2]])
+  names(ambiguityMap) <- "drainageAmbiguity"
+  list(classMap = WB_VegBasedDrainageMap, probabilityMap = probabilityMap,
+       ambiguityMap = ambiguityMap)
+}
+
+#' Return drainage class scores for a block of complete predictor rows
+#' @param model Fitted classifier supporting `predict(type = "prob")`.
+#' @param data Predictor data frame with no missing rows, as supplied by terra.
+#' @return Numeric matrix with columns `poorly.drained` and `well.drained` in
+#'   that order. Stops if the model cannot return both class scores.
+#' @details Prediction may consume random numbers for models with vote ties.
+predictDrainageClassScores <- function(model, data) {
+  # Select by label so the reported layers don't depend on factor ordering.
+  scores <- stats::predict(model, data, type = "prob")
+  classes <- c("poorly.drained", "well.drained")
+  if (length(colnames(scores)) != 2L || !all(classes %in% colnames(scores))) {
+    stop("Drainage diagnostics require class scores named poorly.drained and well.drained.")
+  }
+  as.matrix(scores[, classes, drop = FALSE])
 }
 
 #' Find the raster columns and category labels required by a fitted drainage model

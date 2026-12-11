@@ -27,6 +27,8 @@ defineModule(sim, list(
                     "DEM source and verification policy: refresh, reuse, localOnly, localVerify or localTrusted."),
     defineParameter("predictionWorkers", "numeric", 1, 1, NA,
                     "Positive integer worker count for drainage prediction; 1 uses the main R process."),
+    defineParameter("outputDrainageDiagnostics", "logical", FALSE, NA, NA,
+                    "Add drainage class-score and classification-ambiguity maps at each drainage update."),
     defineParameter("WB_VegBasedDrainageTimeStep", "numeric", NA_real_, NA, NA,
                     "Simulation time at which the drainage map is regenerated."),
     defineParameter("searchDistInPixelNb", "numeric", 1, 0, NA,
@@ -104,7 +106,13 @@ defineModule(sim, list(
   outputObjects = rbind(
     createsOutput(objectName = "WB_VegBasedDrainageMap", 
                   objectClass = "SpatRast", 
-                  desc = "Drainage map predicted from the model")
+                  desc = "Drainage map predicted from the model"),
+    createsOutput(objectName = "WB_VegBasedDrainageProbabilityMap",
+                  objectClass = "SpatRaster",
+                  desc = "Optional two-layer model class-score map, produced when outputDrainageDiagnostics is TRUE."),
+    createsOutput(objectName = "WB_VegBasedDrainageAmbiguityMap",
+                  objectClass = "SpatRaster",
+                  desc = "Optional inverse class-score margin, not calibrated prediction error.")
   )
 ))
 
@@ -221,9 +229,11 @@ alignDrainagePredictionInputs <- function(sim, template) {
 
 #' Predict drainage for the current forest map
 #' @param sim SpaDES state with the current forest grid and drainage inputs.
-#' @return Updated state containing the fitted model and drainage class raster.
+#' @return Updated state containing the fitted model and drainage class raster,
+#'   plus class-score and ambiguity maps if `outputDrainageDiagnostics` is TRUE.
 #' @details Fits a model if necessary, aligns the required predictors, and may
-#'   start temporary prediction workers if configured.
+#'   start temporary prediction workers if configured. The optional outputs
+#'   are updated in the simulation state, not explicitly saved to disk.
 reComputeDrainageMap <- function(sim) {
   # The forest grid is required even if stand type is not a model predictor.
   if (is.null(sim$WB_HartJohnstoneForestClassesMap))
@@ -232,7 +242,8 @@ reComputeDrainageMap <- function(sim) {
   sim <- alignDrainagePredictionInputs(sim, sim$WB_HartJohnstoneForestClassesMap)
   message("Recomputing sim$WB_VegBasedDrainageMap for ", 
           format(ncell(sim$WB_HartJohnstoneForestClassesMap), scientific = FALSE), " pixels..")
-  sim$WB_VegBasedDrainageMap <- computeDrainageMap(
+  diagnostics <- isTRUE(P(sim)$outputDrainageDiagnostics)
+  prediction <- computeDrainageMap(
     WB_VegBasedDrainageModel = sim$WB_VegBasedDrainageModel,
     HJForestClassesMap = sim$WB_HartJohnstoneForestClassesMap,
     TWIMap = sim$TWIMap,
@@ -243,9 +254,18 @@ reComputeDrainageMap <- function(sim) {
     WB_VBD_SiltMap = sim$WB_VBD_SiltMap,
     WB_VBD_BDMap = sim$WB_VBD_BDMap,
     EcoProvincesMap = sim$EcoProvincesMap,
-    predictionWorkers = P(sim)$predictionWorkers
+    predictionWorkers = P(sim)$predictionWorkers,
+    outputDrainageDiagnostics = diagnostics
   )
-  
+
+  # Publish diagnostics separately so downstream modules still receive the class map.
+  if (diagnostics) {
+    sim$WB_VegBasedDrainageMap <- prediction$classMap
+    sim$WB_VegBasedDrainageProbabilityMap <- prediction$probabilityMap
+    sim$WB_VegBasedDrainageAmbiguityMap <- prediction$ambiguityMap
+  } else {
+    sim$WB_VegBasedDrainageMap <- prediction
+  }
   return(invisible(sim))
 }
 

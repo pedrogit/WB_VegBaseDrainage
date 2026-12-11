@@ -194,7 +194,8 @@ testthat::test_that("initialization grids are declared without losing the classi
   )
   testthat::expect_identical(
     metadata$outputObjects$objectName,
-    "WB_VegBasedDrainageMap"
+    c("WB_VegBasedDrainageMap", "WB_VegBasedDrainageProbabilityMap",
+      "WB_VegBasedDrainageAmbiguityMap")
   )
 })
 
@@ -442,6 +443,58 @@ testthat::test_that("supplied models prepare and predict with only their require
   testthat::expect_error(e$drainagePredictorSchema(model), "No drainage raster source.*unmapped")
 })
 
+testthat::test_that("opt-in drainage diagnostics preserve the class map, grid and RNG", {
+  testthat::skip_if_not_installed("randomForest")
+  testthat::skip_if_not_installed("caret")
+  withr::local_seed(13)
+  e <- drainageTestEnv()
+  e$ncell <- terra::ncell
+  e$P <- function(sim) list(predictionWorkers = 1L, outputDrainageDiagnostics = sim$diagnostics)
+  train <- data.frame(twi = rep(1:10, each = 4), drainage = factor(
+    rep(c("poorly.drained", "well.drained", "poorly.drained", "poorly.drained"), 10)))
+  models <- list(
+    randomForest::randomForest(drainage ~ twi, train, ntree = 10),
+    caret::train(drainage ~ twi, data = train, method = "rf",
+                 trControl = caret::trainControl(method = "none"), tuneGrid = data.frame(mtry = 1),
+                 ntree = 10)
+  )
+  grid <- drainageTestInputs(e)$WB_HartJohnstoneForestClassesMap
+  for (model in models) {
+    sim <- list(WB_VegBasedDrainageModel = model, WB_HartJohnstoneForestClassesMap = grid,
+                # Only one cell has both a forest class and a usable predictor.
+                TWIMap = terra::setValues(grid, c(1, NA, NA, 2)))
+    set.seed(43)
+    baseline <- e$reComputeDrainageMap(sim)
+    classSeed <- .Random.seed
+    testthat::expect_null(baseline$WB_VegBasedDrainageProbabilityMap)
+    testthat::expect_null(baseline$WB_VegBasedDrainageAmbiguityMap)
+
+    sim$diagnostics <- TRUE
+    set.seed(43)
+    out <- e$reComputeDrainageMap(sim)
+    testthat::expect_identical(.Random.seed, classSeed)
+    classMap <- out$WB_VegBasedDrainageMap
+    scores <- out$WB_VegBasedDrainageProbabilityMap
+    ambiguity <- out$WB_VegBasedDrainageAmbiguityMap
+    testthat::expect_equal(terra::values(classMap), terra::values(baseline$WB_VegBasedDrainageMap))
+    testthat::expect_identical(terra::levels(classMap), terra::levels(baseline$WB_VegBasedDrainageMap))
+    testthat::expect_true(terra::compareGeom(scores, ambiguity, grid))
+    testthat::expect_identical(names(scores), c("poorly.drained", "well.drained"))
+    expected <- as.numeric(stats::predict(model, data.frame(twi = 1), type = "prob"))
+    testthat::expect_equal(as.numeric(terra::values(scores)[1, ]), expected, tolerance = 1e-7)
+    testthat::expect_true(all(is.na(terra::values(scores)[-1, ])))
+    testthat::expect_equal(as.numeric(terra::values(ambiguity)),
+                           c(1 - abs(diff(expected)), NA, NA, NA), tolerance = 1e-7)
+  }
+
+  sim$TWIMap <- terra::init(grid, NA_real_)
+  out <- e$reComputeDrainageMap(sim)
+  testthat::expect_identical(names(out$WB_VegBasedDrainageProbabilityMap),
+                             c("poorly.drained", "well.drained"))
+  testthat::expect_true(all(is.na(terra::values(out$WB_VegBasedDrainageProbabilityMap))))
+  testthat::expect_true(all(is.na(terra::values(out$WB_VegBasedDrainageAmbiguityMap))))
+})
+
 testthat::test_that("observed categories must match labels from the fitted formula", {
   testthat::skip_if_not_installed("caret")
   testthat::skip_if_not_installed("randomForest")
@@ -658,6 +711,11 @@ testthat::test_that("configured parallel prediction matches untied serial predic
   )
   testthat::expect_equal(terra::values(parallel), terra::values(serial))
   testthat::expect_equal(levels(parallel), levels(serial))
+  args$outputDrainageDiagnostics <- TRUE
+  serial <- do.call(e$computeDrainageMap, args)
+  parallel <- do.call(e$computeDrainageMap, c(args, list(predictionWorkers = 2L)))
+  testthat::expect_equal(terra::values(parallel$probabilityMap), terra::values(serial$probabilityMap))
+  testthat::expect_equal(terra::values(parallel$ambiguityMap), terra::values(serial$ambiguityMap))
 })
 
 testthat::test_that("prediction event forwards its configured worker count", {
