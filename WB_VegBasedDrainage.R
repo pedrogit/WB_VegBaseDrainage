@@ -25,6 +25,8 @@ defineModule(sim, list(
                     "Optional new RDS path at which to save a model fitted by this run."),
     defineParameter("MRDEMMode", "character", "reuse", NA, NA,
                     "DEM source and verification policy: refresh, reuse, localOnly, localVerify or localTrusted."),
+    defineParameter("MRDEMBufferCells", "numeric", 50, 0, NA,
+                    "Whole initialization-grid cells to add per side when cropping MRDEM for missing terrain predictors."),
     defineParameter("predictionWorkers", "numeric", 1, 1, NA,
                     "Positive integer worker count for drainage prediction; 1 uses the main R process."),
     defineParameter("outputDrainageDiagnostics", "logical", FALSE, NA, NA,
@@ -275,8 +277,12 @@ reComputeDrainageMap <- function(sim) {
 #' @details May read a model RDS or write a newly fitted one when requested.
 #'   Missing inputs may require downloads, cache writes, and WhiteboxTools.
 #'   A supplied DEM bypasses MRDEM acquisition and is staged only if needed.
+#'   A positive MRDEM buffer expands only the automatically acquired DEM's
+#'   study rectangle before the plot union and uses separate terrain output files.
 .inputObjects <- function(sim) {
+  # Validate the DEM settings before preparing inputs.
   demPolicy <- resolveMRDEMMode(P(sim)$MRDEMMode)
+  demBufferCells <- resolveMRDEMBufferCells(P(sim)$MRDEMBufferCells)
   userTags <- c(currentModule(sim), "function:.inputObjects") 
   # Load before selecting layers so reusing a model never prepares training inputs.
   reuse <- P(sim)$reuseSavedModel
@@ -395,11 +401,21 @@ reComputeDrainageMap <- function(sim) {
     terrainCacheInput <- staged$checksum
     terrainOutputDir <- dirname(staged$path)
   } else if (length(missingTerrain)) {
-    
+    # Keep the original crop and mask at zero. Otherwise expand the study
+    # rectangle before joining it with the unchanged training buffers.
+    demCropArea <- plotAndPixelGroupArea
+    if (demBufferCells > 0) {
+      demCropArea <- vect(bufferMRDEMStudyExtent(baseRast, demBufferCells), crs = baseCRS)
+      if (needsTraining) {
+        demCropArea <- terra::aggregate(rbind(plotPoints100KmBuffers, demCropArea))
+      }
+    }
+
     message("##############################################################################")   
     message("MRDEMMap not supplied.")   
-    message("Downloading/cropping/masking medium resolution ")
-    message("MRDEM dem (80GB) to union of studyarea and a 100km buffer around buffered plot points...")
+    message("Preparing native-grid MRDEM for the study area",
+            if (demBufferCells > 0) paste0(" + ", demBufferCells, " initialization cells per side"),
+            if (needsTraining) " and the 100 km training plot buffers", "...")
     
     # message("------------------------------------------------------------------------------")   
     # message("Downloading a cropped version of MRDEM...")
@@ -415,6 +431,16 @@ reComputeDrainageMap <- function(sim) {
     # message("Projecting and masking MRDEM...")
     # Keep native-grid terrain files separate from the previous prepared DEM and derivatives.
     terrainOutputDir <- file.path(getPaths()$cachePath, "nativeMRDEM")
+    if (demBufferCells > 0) {
+      # Isolate all prepared files by buffer size and crop geometry, while sharing
+      # the source download and its checksum registration with unbuffered runs.
+      areaKey <- digest::digest(
+        list(crs = baseCRS, geom = terra::geom(demCropArea)), algo = "xxhash64"
+      )
+      terrainOutputDir <- file.path(
+        terrainOutputDir, paste0("buffer-", sprintf("%.17g", demBufferCells), "-cells"), areaKey
+      )
+    }
     if (!dir.exists(terrainOutputDir) &&
         !dir.create(terrainOutputDir, recursive = TRUE, showWarnings = FALSE)) {
       stop("Cannot create the native-grid MRDEM cache directory: ", terrainOutputDir)
@@ -443,8 +469,8 @@ reComputeDrainageMap <- function(sim) {
           sourcePathRaw = charToRaw(normalizePath(localDem, winslash = "/", mustWork = TRUE)),
           sourceFingerprint = sourceFingerprint,
           processingVersion = localDEMProcessingVersion(),
-          cropTo = plotAndPixelGroupArea,
-          maskTo = plotAndPixelGroupArea,
+          cropTo = demCropArea,
+          maskTo = demCropArea,
           method = "bilinear",
           writeTo = plotAndPixelGroupAreaDemPath,
           overwrite = TRUE,
@@ -453,16 +479,16 @@ reComputeDrainageMap <- function(sim) {
         )
       } else {
         sim$MRDEMMap <- Cache(
-        reproducible::postProcessTo,
-        from = terra::rast(localDem),
-        cropTo = plotAndPixelGroupArea,
-        maskTo = plotAndPixelGroupArea,
-        method = "bilinear",
-        writeTo = plotAndPixelGroupAreaDemPath,
-        overwrite = TRUE,
-        cachePath = getPaths()$cachePath,
-        userTags = c(userTags, "MRDEMMap", "local-only")
-      )
+          reproducible::postProcessTo,
+          from = terra::rast(localDem),
+          cropTo = demCropArea,
+          maskTo = demCropArea,
+          method = "bilinear",
+          writeTo = plotAndPixelGroupAreaDemPath,
+          overwrite = TRUE,
+          cachePath = getPaths()$cachePath,
+          userTags = c(userTags, "MRDEMMap", "local-only")
+        )
       }
     } else {
       sim$MRDEMMap <- Cache(
@@ -471,8 +497,8 @@ reComputeDrainageMap <- function(sim) {
         targetFile = "mrdem-30-dtm.tif",
         destinationPath = getPaths()$cachePath,
         fun = terra::rast,
-        cropTo = plotAndPixelGroupArea,
-        maskTo = plotAndPixelGroupArea,
+        cropTo = demCropArea,
+        maskTo = demCropArea,
         method = "bilinear",
         writeTo = plotAndPixelGroupAreaDemPath,
         userTags = c(userTags, "MRDEMMap"),

@@ -22,6 +22,49 @@ resolveMRDEMMode <- function(mode = "reuse") {
   )
 }
 
+#' Validate the automatically prepared MRDEM buffer setting
+#' @param cells Numeric scalar: finite nonnegative whole cells per side.
+#'   An absent setting (`NULL`) uses the default of 50; `NA` is invalid.
+#' @return Numeric scalar cell count. Stops for invalid settings; no side effects.
+resolveMRDEMBufferCells <- function(cells = 50) {
+  # Treat a missing parameter entry as unset, but reject malformed values.
+  if (is.null(cells)) return(50)
+  if (!is.numeric(cells) || is.complex(cells) || !is.null(dim(cells)) ||
+      length(cells) != 1L || !is.finite(cells) || cells < 0 || cells != floor(cells)) {
+    stop("MRDEMBufferCells must be a single finite nonnegative whole number.")
+  }
+  as.numeric(cells)
+}
+
+#' Expand the MRDEM study rectangle by initialization-grid cells
+#' @param grid Initialization SpatRaster. A positive buffer requires a projected
+#'   CRS with known linear units and finite positive x and y cell sizes.
+#' @param cells Numeric nonnegative whole cells per side, default 50. `NULL`
+#'   uses the default; `NA` is invalid. The x and y resolutions are used separately.
+#' @return SpatExtent in the grid's coordinate units; at 0, the original extent.
+#' @details Stops if the buffered coordinates are not finite. Does not extend,
+#'   resample, or write a raster, or change the grid used for prediction.
+bufferMRDEMStudyExtent <- function(grid, cells = 50) {
+  # Preserve the original extent without imposing CRS restrictions at zero.
+  cells <- resolveMRDEMBufferCells(cells)
+  studyExtent <- terra::ext(grid)
+  if (cells == 0) return(studyExtent)
+
+  # Use projected coordinate units directly; resolution is already in those units.
+  gridCRS <- terra::crs(grid)
+  units <- terra::linearUnits(grid)
+  if (!grepl("\\b(PROJCRS|PROJCS)\\s*\\[", gridCRS, perl = TRUE) ||
+      !is.finite(units) || units <= 0) {
+    stop("Positive MRDEMBufferCells requires a projected initialization grid with known linear units.")
+  }
+  cellSize <- terra::res(grid)
+  bounds <- as.vector(studyExtent) + rep(cells * cellSize, each = 2L) * c(-1, 1, -1, 1)
+  if (any(!is.finite(cellSize) | cellSize <= 0) || any(!is.finite(bounds))) {
+    stop("MRDEMBufferCells must produce a finite extent from positive initialization cell sizes.")
+  }
+  terra::ext(bounds)
+}
+
 #' Read local DEM metadata used for checksum reuse
 #'
 #' @param path Character path to one existing regular DEM file.

@@ -12,7 +12,8 @@ drainageTestEnv <- function() {
     list(
       searchDistInPixelNb = 1,
       WB_VegBasedDrainageTimeStep = NA_real_,
-      MRDEMMode = "reuse"
+      MRDEMMode = "reuse",
+      MRDEMBufferCells = 0
     )
   }
   # Main input preparation also uses these unqualified terra functions.
@@ -74,7 +75,8 @@ testthat::test_that("drainage interval defaults and invalid values are explicit"
 testthat::test_that("standalone supplied model needs neither plots nor downloads", {
   e <- drainageTestEnv()
   sim <- drainageTestInputs(e)
-  e$Cache <- e$getAndcleanPlotData <- function(...) {
+  e$P <- function(sim) list(MRDEMMode = "reuse", MRDEMBufferCells = 63)
+  e$bufferMRDEMStudyExtent <- e$Cache <- e$getAndcleanPlotData <- function(...) {
     stop("unexpected preparation")
   }
   # Fail on preparation calls so a supplied model cannot silently trigger downloads.
@@ -96,11 +98,13 @@ testthat::test_that("standalone supplied model needs neither plots nor downloads
 testthat::test_that("missing aspect uses the supplied DEM without acquiring MRDEM", {
   e <- drainageTestEnv()
   cache <- withr::local_tempdir(tmpdir = Sys.getenv("WB_DRAINAGE_TEST_SCRATCH", unset = tempdir()))
+  cache <- normalizePath(cache, winslash = "/", mustWork = TRUE)
   e$getPaths <- function() list(cachePath = cache, cache = cache)
-  e$P <- function(sim) list(MRDEMMode = "localVerify")
-  e$prepInputs <- e$fingerprintLocalDEM <- e$generateTWIMap <- e$generateDownslopeDistMap <- function(...) {
+  e$P <- function(sim) list(MRDEMMode = "localVerify", MRDEMBufferCells = 63)
+  e$bufferMRDEMStudyExtent <- e$prepInputs <- e$fingerprintLocalDEM <- function(...) {
     stop("unexpected acquisition, verification, or derivative generation")
   }
+  e$generateTWIMap <- e$generateDownslopeDistMap <- e$prepInputs
   sim <- drainageTestInputs(e)
   sim$MRDEMMap <- terra::setValues(sim$AspectMap, c(300.125, 270, 250, NA))
   sim$AspectMap <- NULL
@@ -121,11 +125,146 @@ testthat::test_that("missing aspect uses the supplied DEM without acquiring MRDE
   out <- e$.inputObjects(sim)
   testthat::expect_identical(calls, 1L)
   testthat::expect_true(file.exists(stagedPath))
+  testthat::expect_identical(dirname(dirname(stagedPath)), file.path(cache, "suppliedMRDEM"))
   testthat::expect_identical(out$MRDEMMap, sim$MRDEMMap)
   testthat::expect_identical(out$TWIMap, sim$TWIMap)
   testthat::expect_identical(out$DownslopeDistMap, sim$DownslopeDistMap)
   testthat::expect_identical(names(out$AspectMap), "aspect")
   testthat::expect_equal(as.numeric(terra::values(out$AspectMap)), rep(135, 4))
+})
+
+testthat::test_that("all automatic MRDEM branches use the buffered area and separate files", {
+  testthat::skip_if_not_installed("reproducible")
+  e <- drainageTestEnv()
+  cache <- withr::local_tempdir(tmpdir = Sys.getenv("WB_DRAINAGE_TEST_SCRATCH", unset = tempdir()))
+  cache <- normalizePath(cache, winslash = "/", mustWork = TRUE)
+  e$getPaths <- function() list(cachePath = cache, cache = cache)
+  sourcePath <- file.path(cache, "mrdem-30-dtm.tif")
+  native <- terra::rast(xmin = -500, xmax = 700, ymin = -500, ymax = 700,
+                        resolution = 25, crs = "EPSG:3005", vals = 100)
+  terra::writeRaster(native, sourcePath)
+  e$extractURL <- function(...) "https://example.invalid/dem.tif"
+  e$fingerprintLocalDEM <- function(path, reverify) {
+    testthat::expect_identical(path, sourcePath)
+    list(checksum = "test")
+  }
+  e$localDEMProcessingVersion <- function() list(version = "test")
+  e$prepInputs <- function(...) stop("unexpected source preparation")
+  e$cacheableWhiteboxFct <- function(...) stop("unexpected WhiteboxTools call")
+  sim <- drainageTestInputs(e)
+  sim$AspectMap <- NULL
+  e$P <- function(sim) {
+    if (is.null(cells)) list(MRDEMMode = mode) else list(MRDEMMode = mode, MRDEMBufferCells = cells)
+  }
+  # Capture dispatch and stand in for source preparation and WhiteboxTools.
+  e$Cache <- function(FUN, ...) {
+    args <- list(...)
+    if (identical(FUN, e$cacheableWhiteboxFct)) {
+      testthat::expect_identical(args$dem, preparedPath)
+      testthat::expect_identical(dirname(args$output), dirname(preparedPath))
+      return(terra::writeRaster(terra::init(terra::rast(args$dem), 135), args$output,
+                               overwrite = TRUE))
+    }
+    testthat::expect_identical(FUN, expectedFunction)
+    if (mode == "reuse") testthat::expect_identical(args$destinationPath, cache)
+    if (mode == "localOnly") {
+      testthat::expect_identical(normalizePath(terra::sources(args$from), winslash = "/"),
+                                 normalizePath(sourcePath, winslash = "/"))
+    }
+    if (mode == "localTrusted") {
+      testthat::expect_identical(rawToChar(args$sourcePathRaw),
+                                 normalizePath(sourcePath, winslash = "/", mustWork = TRUE))
+    }
+    testthat::expect_null(args$projectTo)
+    testthat::expect_equal(terra::geom(args$cropTo), terra::geom(args$maskTo))
+    testthat::expect_equal(unname(as.vector(terra::ext(args$cropTo))), expectedExtent)
+    preparedPath <<- args$writeTo
+    prepared <- terra::crop(native, args$cropTo, mask = TRUE)
+    terra::writeRaster(prepared, preparedPath, overwrite = TRUE)
+  }
+  modes <- list(reuse = e$prepInputs, localOnly = reproducible::postProcessTo,
+                localTrusted = e$processFingerprintedDEM)
+  preparedPath <- NULL
+  grid <- sim$WB_HartJohnstoneForestClassesMap
+  for (mode in names(modes)) {
+    expectedFunction <- modes[[mode]]
+    for (cells in list(0, 1, 2, NULL)) {
+      expectedCells <- if (is.null(cells)) 50 else cells
+      expectedExtent <- c(0, 200, 0, 200) + expectedCells * c(-100, 100, -100, 100)
+      out <- e$.inputObjects(sim)
+      if (expectedCells == 0) {
+        testthat::expect_identical(preparedPath,
+                                   file.path(cache, "nativeMRDEM", "plotAndPixelGroupAreaDem.tif"))
+      } else {
+        testthat::expect_identical(dirname(dirname(preparedPath)),
+                                   file.path(cache, "nativeMRDEM", paste0("buffer-", expectedCells, "-cells")))
+      }
+      testthat::expect_equal(terra::res(out$MRDEMMap), c(25, 25))
+      testthat::expect_true(terra::compareGeom(out$AspectMap, grid))
+      testthat::expect_identical(out$TWIMap, sim$TWIMap)
+      testthat::expect_identical(out$DownslopeDistMap, sim$DownslopeDistMap)
+    }
+  }
+  # Reject a bad setting before any preparation; reject angular grids only when used.
+  cells <- -1
+  testthat::expect_error(e$.inputObjects(sim), "MRDEMBufferCells.*whole number")
+  cells <- 1
+  terra::crs(sim$WB_HartJohnstoneForestClassesMap) <- "EPSG:4326"
+  testthat::expect_error(e$.inputObjects(sim), "projected initialization grid")
+})
+
+testthat::test_that("training plot buffers and other inputs keep their original coverage", {
+  e <- drainageTestEnv()
+  cache <- withr::local_tempdir(tmpdir = Sys.getenv("WB_DRAINAGE_TEST_SCRATCH", unset = tempdir()))
+  e$getPaths <- function() list(cachePath = cache, cache = cache)
+  e$P <- function(sim) list(MRDEMMode = "reuse", MRDEMBufferCells = cells)
+  e$extractURL <- function(...) "https://example.invalid/input"
+  e$prepInputs <- function(...) stop("unexpected source preparation")
+  e$cacheableWhiteboxFct <- function(...) stop("unexpected WhiteboxTools call")
+  e$whiteboxRasterSource <- function(...) invisible(NULL)
+  e$fitDrainageModelIfReady <- function(sim, allowDefer) sim
+  e$rasterize <- terra::rasterize
+  sim <- drainageTestInputs(e)
+  sim$WB_VegBasedDrainageModel <- sim$WB_VBD_ClayMap <- sim$EcoProvincesMap <- sim$AspectMap <- NULL
+  grid <- terra::rast(nrows = 2, ncols = 2, xmin = 0, xmax = 20000,
+                      ymin = 0, ymax = 20000, crs = "EPSG:3005", vals = 1:4)
+  sim$WB_HartJohnstoneForestClassesMap <- grid
+  sim$plotPoints <- terra::vect(data.frame(x = 300000, y = 0), geom = c("x", "y"),
+                                crs = terra::crs(grid))
+  plotBuffer <- terra::aggregate(terra::buffer(sim$plotPoints, width = 100000))
+  oldStudy <- terra::vect(terra::ext(grid), crs = terra::crs(grid))
+  largerStudy <- terra::vect(terra::ext(-20000, 40000, -20000, 40000), crs = terra::crs(grid))
+  original <- terra::aggregate(rbind(plotBuffer, oldStudy))
+  enlarged <- terra::aggregate(rbind(plotBuffer, largerStudy))
+  # Intercept the soil expression without executing its external processing.
+  e$Cache <- function(FUN, ...) {
+    expr <- substitute(FUN)
+    if (is.call(expr) && identical(expr[[1L]], quote(getAndPatchCANSISSoilMap))) {
+      testthat::expect_equal(terra::geom(eval(expr$plotAndPixelGroupArea, parent.frame())),
+                             terra::geom(original))
+      return(grid)
+    }
+    args <- list(...)
+    if (identical(FUN, e$prepInputs) && args$targetFile == "mrdem-30-dtm.tif") {
+      testthat::expect_equal(terra::geom(args$cropTo), terra::geom(expectedDEM))
+      testthat::expect_equal(terra::geom(args$maskTo), terra::geom(expectedDEM))
+      return(grid)
+    }
+    if (identical(FUN, e$prepInputs)) {
+      testthat::expect_equal(terra::geom(args$cropTo), terra::geom(original))
+      testthat::expect_true(terra::compareGeom(args$projectTo, terra::extend(grid, original)))
+      oldStudy$NA_L3NAME <- "test"
+      return(oldStudy)
+    }
+    if (identical(FUN, e$cacheableWhiteboxFct)) return(terra::init(grid, 135))
+    stop("unexpected cache call")
+  }
+  for (cells in c(0, 2)) {
+    expectedDEM <- if (cells == 0) original else enlarged
+    out <- e$.inputObjects(sim)
+    testthat::expect_identical(out$plotPoints, sim$plotPoints)
+    testthat::expect_identical(out$WB_HartJohnstoneForestClassesMap, grid)
+  }
 })
 
 testthat::test_that("supplied DEM derivatives hit Cache until elevations change", {
@@ -173,6 +312,7 @@ testthat::test_that("unusable supplied DEM identifies missing derivatives and is
 testthat::test_that("initialization grids are declared without losing the classifier dependency", {
   e <- drainageTestEnv()
   metadata <- NULL
+  bufferDefault <- NULL
   e$defineModule <- function(sim, definition) metadata <<- definition
   e$expectsInput <- e$createsOutput <- function(
     objectName,
@@ -182,8 +322,12 @@ testthat::test_that("initialization grids are declared without losing the classi
   ) {
     data.frame(objectName = objectName, objectClass = objectClass)
   }
-  e$defineParameter <- function(...) data.frame()
+  e$defineParameter <- function(name, type, default, min, max, desc) {
+    if (identical(name, "MRDEMBufferCells")) bufferDefault <<- default
+    data.frame()
+  }
   sys.source(testthat::test_path("..", "..", "WB_VegBasedDrainage.R"), e)
+  testthat::expect_equal(bufferDefault, 50)
   testthat::expect_true(all(
     c("WB_HartJohnstoneForestClassesMap", "pixelGroupMap", "rasterToMatch") %in%
       metadata$inputObjects$objectName
@@ -418,7 +562,7 @@ testthat::test_that("supplied models prepare and predict with only their require
   e <- drainageTestEnv()
   e$Cache <- function(...) stop("unexpected preparation for an unused layer")
   e$ncell <- terra::ncell
-  e$P <- function(sim) list(MRDEMMode = "localOnly", predictionWorkers = 1L)
+  e$P <- function(sim) list(MRDEMMode = "localOnly", MRDEMBufferCells = 0, predictionWorkers = 1L)
   train <- data.frame(twi = rep(1:2, each = 10), drainage = factor(
     rep(c("poorly.drained", "well.drained"), each = 10)))
   grid <- drainageTestInputs(e)$WB_HartJohnstoneForestClassesMap
@@ -518,7 +662,7 @@ testthat::test_that("a forward fit records provenance and reloads for prediction
   e <- drainageTestEnv()
   folder <- withr::local_tempdir(tmpdir = Sys.getenv("WB_DRAINAGE_TEST_SCRATCH", unset = tempdir()))
   path <- file.path(folder, "drainage.rds")
-  e$P <- function(sim) c(list(MRDEMMode = "reuse", searchDistInPixelNb = 0,
+  e$P <- function(sim) c(list(MRDEMMode = "reuse", MRDEMBufferCells = 0, searchDistInPixelNb = 0,
                              predictionWorkers = 1L), sim$modelFiles)
   e$ncell <- terra::ncell
   e$twoClassSummary <- caret::twoClassSummary

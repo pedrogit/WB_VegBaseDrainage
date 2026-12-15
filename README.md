@@ -61,6 +61,7 @@ Racine, P., Caseiro Guilhem, A., Cumming, S.G. (2026) *WB_VegBasedDrainage: A Sp
 | `predictionWorkers` | `numeric` | `1` | Positive integer worker count for prediction. `1` uses the main R process; larger values start and stop a worker cluster per prediction event. Extra workers may be slower because of startup and data transfer overhead. |
 | `outputDrainageDiagnostics` | `logical` | `FALSE` | Add class-score and classification-ambiguity maps at each drainage update. The class map is unchanged. |
 | `MRDEMMode` | `character` | `"reuse"` | DEM source and verification policy: `"refresh"`, `"reuse"`, `"localOnly"`, `"localVerify"` or `"localTrusted"`. See below. |
+| `MRDEMBufferCells` | `numeric` | `50` | Nonnegative whole initialization-grid cells added to each side of the study rectangle when cropping MRDEM for missing required terrain predictors. |
 | `reuseSavedModel` | `logical` | `FALSE` | Use the shared model in the SpaDES input directory. Fit and save there only if the file is absent. |
 | `drainageModelInputPath` | `character` | `""` | Load an existing model RDS with training provenance instead of fitting. |
 | `drainageModelOutputPath` | `character` | `""` | Save the model fitted by this run to a new RDS in an existing directory. |
@@ -75,7 +76,7 @@ The modes below move from **requesting fresh data toward greater reuse of existi
 
 The **checksum** is a short identifying code calculated from a file's contents to detect changes. Calculating a full-file checksum requires reading the whole file—approximately **84 GB (78 GiB)** for the national DEM used in testing. Reusing a previously calculated checksum avoids that repeated read. A registered checksum detects changes relative to the registered contents; it does not establish that the initial download is authentic, complete, or scientifically suitable.
 
-**DEM preparation** includes obtaining the elevation data if needed, cropping it to the required area, converting it to the model's coordinate system and grid, and masking areas outside the required coverage. The prepared DEM is then used to calculate wetness, downslope distance, and aspect. A matching cached result allows DEM preparation to be skipped.
+**DEM preparation** includes obtaining the elevation data if needed, cropping it to the required area, and masking areas outside that coverage. Terrain calculations for wetness, downslope distance, and aspect use the native DEM grid, not the initialization grid. A matching cached result allows DEM preparation to be skipped.
 
 | Mode | When to use it |
 | --- | --- |
@@ -97,6 +98,12 @@ When `MRDEMMap` is supplied and a derivative is missing, the module writes a can
 
 
 **In brief:** If you supply all three terrain maps, the module leaves the DEM alone. If a map is missing, it uses your DEM if you supplied one; otherwise, it gets MRDEM according to the `MRDEMMode` parameter. With a supplied DEM, the module reuses cached terrain maps when the DEM is unchanged and recalculates the missing maps when it changes.
+
+#### MRDEM study-area buffer
+
+The `MRDEMBufferCells` parameter defaults to 50 initialization-grid cells on each side of the study rectangle: at 240 m resolution, that is 12 km per side. The module uses the x and y cell sizes separately and requires a projected initialization grid with known linear units for a positive buffer. It uses the forest-class map as the initialization grid when available, otherwise `pixelGroupMap`, then `rasterToMatch`.
+
+The module expands the rectangle **before** combining it with any existing 100 km training-plot buffers. This changes only the crop and mask used when the module prepares MRDEM for missing required terrain predictors, in any source mode. It does not change the training-plot buffers, soil or ecoprovince coverage, supplied DEMs or terrain predictors, or the prediction grid. Set `params$WB_VegBasedDrainage$MRDEMBufferCells <- 0` to keep the original crop, mask, and cache paths. A positive buffer uses a separate `cachePath/nativeMRDEM/buffer-<cells>-cells/<crop-key>/` directory for the prepared DEM and terrain outputs, while keeping the source and its checksum registration in the same location. Changing the buffer or crop geometry can require preparing the DEM and terrain outputs again.
 
 ### Expected Module Inputs
 
